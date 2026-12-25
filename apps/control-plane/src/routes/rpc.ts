@@ -4,8 +4,8 @@ import {
   JSON_RPC_ERROR_CODES,
   MAX_RPC_BODY_BYTES,
   createRpcErrorResponse,
-  isAllowedRpcMethod,
-  parseJsonRpcRequest,
+  isBlockedRpcMethod,
+  parseJsonRpcPayload,
   type JsonRpcId,
 } from '@noid-cloud/shared';
 import type { AppConfig } from '../config.js';
@@ -28,7 +28,9 @@ const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 export interface RpcRouteDeps {
   config: Pick<AppConfig, 'allowedOrigins' | 'rpcRateLimitPerMin' | 'rpcUpstreamTimeoutMs'>;
-  repo: Pick<NodesRepository, 'findById'>;
+  repo: Pick<NodesRepository, 'findById'> & {
+    recordRpcMetric?: (nodeId: string, isError: boolean) => void;
+  };
   fetchImpl?: typeof fetch;
   now?: () => number;
   ipLimiter?: RateLimiter;
@@ -201,6 +203,14 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
   const resolveClientIp =
     deps.getClientIp ?? ((c: Context) => extractClientIp(c, { trustProxy: deps.trustProxy }));
 
+  const recordMetric = (nodeId: string, isError: boolean): void => {
+    try {
+      deps.repo.recordRpcMetric?.(nodeId, isError);
+    } catch {
+      // Metrics recording must never break RPC forwarding.
+    }
+  };
+
   const rpcError = (
     status: 400 | 401 | 403 | 404 | 413 | 429 | 502 | 503 | 504,
     code: number,
@@ -277,6 +287,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
     const nodeRateLimit = nodeLimiter.check(`node:${node.id}`);
     const rateLimit = pickTighterRateLimit(ipRateLimit, nodeRateLimit);
     if (!nodeRateLimit.allowed) {
+      recordMetric(node.id, true);
       return rpcError(429, JSON_RPC_ERROR_CODES.RATE_LIMITED, 'Rate limit exceeded', {
         corsDecision,
         rateLimit: nodeRateLimit,
@@ -285,6 +296,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
 
     // 7. Ensure node is running with a safe internal host and valid port (SSRF hardening).
     if (node.status !== 'running' || !node.internalHost) {
+      recordMetric(node.id, true);
       return rpcError(503, JSON_RPC_ERROR_CODES.UPSTREAM_ERROR, 'Node is not ready', {
         corsDecision,
         rateLimit,
@@ -292,6 +304,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
     }
     const upstreamUrl = buildUpstreamUrl(node.internalHost, node.rpcPort);
     if (!upstreamUrl) {
+      recordMetric(node.id, true);
       return rpcError(503, JSON_RPC_ERROR_CODES.UPSTREAM_ERROR, 'Node is not ready', {
         corsDecision,
         rateLimit,
@@ -300,6 +313,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
 
     // 8. Early-reject oversized Content-Length before reading body.
     if (isContentLengthTooLarge(c.req.header('content-length'), MAX_RPC_BODY_BYTES)) {
+      recordMetric(node.id, true);
       return rpcError(
         413,
         JSON_RPC_ERROR_CODES.PAYLOAD_TOO_LARGE,
@@ -311,6 +325,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
     // 9. Stream-read raw request body with strict byte cap.
     const bodyRead = await readStreamWithLimit(c.req.raw.body, MAX_RPC_BODY_BYTES);
     if (!bodyRead.ok) {
+      recordMetric(node.id, true);
       if (bodyRead.reason === 'too_large') {
         return rpcError(
           413,
@@ -325,19 +340,21 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 10. Parse JSON only to validate envelope & method; never re-serialize before forwarding.
+    // 10. Parse JSON only to validate envelope & method(s); never re-serialize before forwarding.
     let parsed: unknown;
     try {
       parsed = JSON.parse(bodyRead.text);
     } catch {
+      recordMetric(node.id, true);
       return rpcError(400, JSON_RPC_ERROR_CODES.PARSE_ERROR, 'Invalid JSON payload', {
         corsDecision,
         rateLimit,
       });
     }
 
-    const validated = parseJsonRpcRequest(parsed);
+    const validated = parseJsonRpcPayload(parsed);
     if (!validated.ok) {
+      recordMetric(node.id, true);
       return rpcError(400, JSON_RPC_ERROR_CODES.INVALID_REQUEST, validated.error, {
         data: { code: validated.code },
         corsDecision,
@@ -345,14 +362,36 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 11. Strict RPC method allowlist check.
-    if (!isAllowedRpcMethod(validated.request.method)) {
-      return rpcError(403, JSON_RPC_ERROR_CODES.FORBIDDEN_METHOD, 'RPC method is not allowed', {
-        id: validated.request.id ?? null,
-        corsDecision,
-        rateLimit,
-      });
+    // 11. RPC method denylist check (reject single call or entire batch if any method is blocked).
+    if (validated.kind === 'single') {
+      if (isBlockedRpcMethod(validated.request.method)) {
+        recordMetric(node.id, true);
+        return rpcError(403, JSON_RPC_ERROR_CODES.FORBIDDEN_METHOD, 'RPC method is blocked', {
+          id: validated.request.id ?? null,
+          corsDecision,
+          rateLimit,
+        });
+      }
+    } else {
+      const blockedRequest = validated.requests.find((req) => isBlockedRpcMethod(req.method));
+      if (blockedRequest) {
+        recordMetric(node.id, true);
+        return rpcError(
+          403,
+          JSON_RPC_ERROR_CODES.FORBIDDEN_METHOD,
+          'Batch contains a blocked RPC method',
+          {
+            id: null,
+            data: { method: blockedRequest.method },
+            corsDecision,
+            rateLimit,
+          },
+        );
+      }
     }
+
+    const errorId: JsonRpcId =
+      validated.kind === 'single' ? (validated.request.id ?? null) : null;
 
     // 12. Forward verbatim raw body with Origin & Authorization stripped.
     let upstreamResponse: Response;
@@ -365,15 +404,16 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
         signal: AbortSignal.timeout(deps.config.rpcUpstreamTimeoutMs),
       });
     } catch (err) {
+      recordMetric(node.id, true);
       if (isTimeoutError(err)) {
         return rpcError(504, JSON_RPC_ERROR_CODES.UPSTREAM_TIMEOUT, 'Upstream RPC timeout', {
-          id: validated.request.id ?? null,
+          id: errorId,
           corsDecision,
           rateLimit,
         });
       }
       return rpcError(502, JSON_RPC_ERROR_CODES.UPSTREAM_ERROR, 'Upstream RPC request failed', {
-        id: validated.request.id ?? null,
+        id: errorId,
         corsDecision,
         rateLimit,
       });
@@ -382,8 +422,9 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
     // 13. Reject 3xx redirects, enforce upstream body size cap, and return raw response verbatim.
     if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
       await upstreamResponse.body?.cancel().catch(() => {});
+      recordMetric(node.id, true);
       return rpcError(502, JSON_RPC_ERROR_CODES.UPSTREAM_ERROR, 'Upstream RPC redirect rejected', {
-        id: validated.request.id ?? null,
+        id: errorId,
         corsDecision,
         rateLimit,
       });
@@ -391,12 +432,13 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
 
     if (isContentLengthTooLarge(upstreamResponse.headers.get('content-length') ?? undefined, MAX_RPC_BODY_BYTES)) {
       await upstreamResponse.body?.cancel().catch(() => {});
+      recordMetric(node.id, true);
       return rpcError(
         502,
         JSON_RPC_ERROR_CODES.UPSTREAM_ERROR,
         `Upstream RPC response exceeds ${MAX_RPC_BODY_BYTES} bytes`,
         {
-          id: validated.request.id ?? null,
+          id: errorId,
           corsDecision,
           rateLimit,
         },
@@ -405,16 +447,19 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
 
     const upstreamBodyRead = await readStreamWithLimit(upstreamResponse.body, MAX_RPC_BODY_BYTES);
     if (!upstreamBodyRead.ok) {
+      recordMetric(node.id, true);
       const message =
         upstreamBodyRead.reason === 'too_large'
           ? `Upstream RPC response exceeds ${MAX_RPC_BODY_BYTES} bytes`
           : 'Failed to read upstream RPC response';
       return rpcError(502, JSON_RPC_ERROR_CODES.UPSTREAM_ERROR, message, {
-        id: validated.request.id ?? null,
+        id: errorId,
         corsDecision,
         rateLimit,
       });
     }
+
+    recordMetric(node.id, upstreamResponse.status >= 400);
 
     const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
     corsPolicy.applyHeaders(responseHeaders, corsDecision, false);

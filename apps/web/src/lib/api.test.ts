@@ -3,8 +3,11 @@ import {
 	createNode,
 	downloadNodeBackup,
 	fetchHealth,
+	fetchNodeLogs,
 	fetchNodeStatus,
-	mapCreateNodeError
+	mapCreateNodeError,
+	rotateNodeToken,
+	sendNodeRpc
 } from './api';
 
 describe('mapCreateNodeError', () => {
@@ -131,5 +134,73 @@ describe('API client security & headers', () => {
 		await expect(fetchNodeStatus('gone', 'tok', { fetchImpl: mockFetch })).rejects.toMatchObject({
 			status: 404
 		});
+	});
+
+	it('posts bearer token on rotateNodeToken and returns the new token', async () => {
+		const mockFetch = vi.fn().mockResolvedValue(
+			new Response(JSON.stringify({ token: 'new-token-456' }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+
+		const res = await rotateNodeToken('n1', 'old-token-123', { fetchImpl: mockFetch });
+		expect(res).toEqual({ token: 'new-token-456' });
+		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/nodes/n1/rotate-token');
+		expect(init.method).toBe('POST');
+		expect((init.headers as Record<string, string>).Authorization).toBe('Bearer old-token-123');
+	});
+
+	it('fetches container logs with tail query parameter and bearer header', async () => {
+		const mockFetch = vi.fn().mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					lines: ['boot ok', 'rpc listening'],
+					tail: 50,
+					truncated: true
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+
+		const res = await fetchNodeLogs('node/1', 'tok-xyz', 50, { fetchImpl: mockFetch });
+		expect(res).toEqual({
+			lines: ['boot ok', 'rpc listening'],
+			tail: 50,
+			truncated: true
+		});
+		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/nodes/node%2F1/logs?tail=50');
+		expect(init.method).toBe('GET');
+		expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tok-xyz');
+	});
+
+	it('sends raw JSON-RPC payload verbatim and returns raw text without parsing u64', async () => {
+		const rawRequest = '{"jsonrpc":"2.0","id":1,"method":"paranoid_test","params":[18446744073709551615]}';
+		const rawResponse = '{"jsonrpc":"2.0","id":1,"result":{"balance":18446744073709551615}}';
+		const mockFetch = vi.fn().mockResolvedValue(
+			new Response(rawResponse, {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+
+		const res = await sendNodeRpc('https://rpc.example.com/rpc/n1', 'tok-rpc', rawRequest, {
+			fetchImpl: mockFetch
+		});
+
+		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('https://rpc.example.com/rpc/n1');
+		expect(init.method).toBe('POST');
+		expect(init.body).toBe(rawRequest);
+		expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tok-rpc');
+		expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+		expect(res.ok).toBe(true);
+		expect(res.status).toBe(200);
+		expect(res.bodyText).toBe(rawResponse);
+		expect(res.bodyText).toContain('18446744073709551615');
+		expect(typeof res.durationMs).toBe('number');
+		expect(res.durationMs).toBeGreaterThanOrEqual(0);
 	});
 });

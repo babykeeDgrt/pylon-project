@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { isValidU64String, toSafeU64String } from '@noid-cloud/shared';
 
 /**
  * Contract/receipt state paths archived by default backups.
@@ -47,7 +48,13 @@ const SAFE_RESOURCE_LIMIT_RE = /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/;
 const MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const CLI_STATUS_TIMEOUT_MS = 5_000;
+const CONTAINER_LOGS_TIMEOUT_MS = 10_000;
+const CONTAINER_LOGS_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+const MIN_LOG_TAIL = 1;
+const MAX_LOG_TAIL = 200;
+const DEFAULT_LOG_TAIL = 100;
 const DEFAULT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+const U64_DECIMAL_TOKEN_RE = /^(?:0|[1-9][0-9]*)$/;
 
 export interface DockerExecOptions {
   timeoutMs?: number;
@@ -84,6 +91,11 @@ export interface CliStatusResult {
   blockHeight: number | null;
   peers: number | null;
   synced: boolean | null;
+}
+
+export interface CliWalletResult {
+  address: string | null;
+  balanceMicronoid: string | null;
 }
 
 export interface RunNodeContainerOptions {
@@ -311,6 +323,101 @@ function parseNonNegativeInt(value: unknown): number | null {
     return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
   }
   return null;
+}
+
+type JsonParseWithContext = (
+  text: string,
+  reviver?: (key: string, value: unknown, context?: { source?: string }) => unknown,
+) => unknown;
+
+/**
+ * Parses JSON while preserving unsigned 64-bit integer tokens as canonical decimal strings
+ * whenever the key is `balance_micronoid` or the integer exceeds `Number.MAX_SAFE_INTEGER`.
+ */
+export function parseJsonLosslessU64(raw: string): unknown {
+  const parse = JSON.parse as JsonParseWithContext;
+  return parse(raw, (key, value, context) => {
+    if (
+      typeof value === 'number' &&
+      context?.source !== undefined &&
+      U64_DECIMAL_TOKEN_RE.test(context.source) &&
+      (key === 'balance_micronoid' || !Number.isSafeInteger(value)) &&
+      isValidU64String(context.source)
+    ) {
+      return context.source;
+    }
+    return value;
+  });
+}
+
+/**
+ * Validates and normalizes a `u64` field from a string, safe integer, or bigint into a
+ * canonical decimal string. Returns `null` for missing or out-of-range values.
+ */
+export function parseU64Field(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return isValidU64String(trimmed) ? trimmed : null;
+  }
+  if (typeof value === 'number' || typeof value === 'bigint') {
+    try {
+      return toSafeU64String(value);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Clamps a requested container log tail line count to the safe range `1..200`.
+ */
+export function clampLogTail(tail: number): number {
+  if (!Number.isFinite(tail)) {
+    return DEFAULT_LOG_TAIL;
+  }
+  return Math.min(Math.max(Math.trunc(tail), MIN_LOG_TAIL), MAX_LOG_TAIL);
+}
+
+function parseCliAddressOutput(stdout: string): string | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === 'string') {
+      const value = parsed.trim();
+      return value.length > 0 ? value : null;
+    }
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const rawAddress = (parsed as Record<string, unknown>).address;
+      if (typeof rawAddress === 'string' && rawAddress.trim().length > 0) {
+        return rawAddress.trim();
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseCliBalanceOutput(stdout: string): string | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = parseJsonLosslessU64(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  return parseU64Field(obj.balance_micronoid ?? obj.balanceMicronoid);
 }
 
 function parseCliStatusOutput(stdout: string): CliStatusResult {
@@ -641,6 +748,57 @@ export class DockerClient {
       peers: fromStatus.peers ?? fromPeers,
       synced: fromStatus.synced,
     };
+  }
+
+  /**
+   * Queries `parano1d-cli --json address` and `parano1d-cli --json balance` inside the container,
+   * preserving `balance_micronoid` as a lossless decimal string for `u64` values beyond
+   * `Number.MAX_SAFE_INTEGER`. Fails gracefully with `null` fields if either command fails.
+   */
+  async execCliWallet(containerIdOrName: string): Promise<CliWalletResult> {
+    assertSafeDockerName(containerIdOrName, 'container identifier');
+
+    const [addressRes, balanceRes] = await Promise.allSettled([
+      this.runner.exec(['exec', containerIdOrName, 'parano1d-cli', '--json', 'address'], {
+        timeoutMs: CLI_STATUS_TIMEOUT_MS,
+      }),
+      this.runner.exec(['exec', containerIdOrName, 'parano1d-cli', '--json', 'balance'], {
+        timeoutMs: CLI_STATUS_TIMEOUT_MS,
+      }),
+    ]);
+
+    const address =
+      addressRes.status === 'fulfilled' ? parseCliAddressOutput(addressRes.value.stdout) : null;
+    const balanceMicronoid =
+      balanceRes.status === 'fulfilled' ? parseCliBalanceOutput(balanceRes.value.stdout) : null;
+
+    return { address, balanceMicronoid };
+  }
+
+  /**
+   * Reads the last `tail` lines (clamped to `1..200`) from a container's stdout and stderr
+   * without invoking a shell.
+   */
+  async getContainerLogs(containerIdOrName: string, tail: number): Promise<string> {
+    assertSafeDockerName(containerIdOrName, 'container identifier');
+    const clampedTail = clampLogTail(tail);
+
+    const { stdout, stderr } = await this.runner.exec(
+      ['logs', '--tail', String(clampedTail), containerIdOrName],
+      {
+        timeoutMs: CONTAINER_LOGS_TIMEOUT_MS,
+        maxBuffer: CONTAINER_LOGS_MAX_BUFFER_BYTES,
+      },
+    );
+
+    const parts: string[] = [];
+    if (stdout.length > 0) {
+      parts.push(stdout.replace(/\r?\n$/, ''));
+    }
+    if (stderr.length > 0) {
+      parts.push(stderr.replace(/\r?\n$/, ''));
+    }
+    return parts.join('\n');
   }
 }
 

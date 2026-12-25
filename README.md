@@ -1,6 +1,6 @@
-# noid-cloud
+# 01
 
-`noid-cloud` runs single-tenant, ephemeral dev and staging [Parano1d](https://github.com/ignotusnemo/parano1d) (`v2.1.0`) nodes behind a CORS-enabled JSON-RPC gateway with bearer authentication, built for browser IDEs like Clause.
+**01** runs single-tenant, ephemeral dev and staging [Parano1d](https://github.com/ignotusnemo/parano1d) (`v2.1.0`) nodes behind a CORS-enabled JSON-RPC gateway with bearer authentication. It is built for browser IDEs like Clause and dApps talking to `parano1d`.
 
 > **Custody warning: ephemeral dev and staging nodes only**
 >
@@ -9,7 +9,7 @@
 ## Architecture and security model
 
 ```text
-[Browser / Clause IDE]
+[Browser / Clause IDE / dApp]
         │  HTTPS + Authorization: Bearer <token> + CORS
         ▼
 [Caddy TLS Proxy (:80/:443)]  ──(proxy net)──▶  [Hono Control Plane + RPC Gateway (:8080)]
@@ -25,25 +25,68 @@ Tenant containers publish no host ports. Only Caddy binds `80/tcp`, `443/tcp`, a
 
 Inside each tenant container, `parano1d` binds RPC to `127.0.0.1:9601` and `socat` forwards `0.0.0.0:9602` on `noid-cloud-net` so the control plane can reach `<container-ip>:9602`. The `noid-cloud-net` bridge is non-internal so real `parano1d` nodes keep outbound P2P access on port `9600`.
 
-The RPC gateway at `POST /rpc/:nodeId` fails closed:
-
-- It compares the bearer token's SHA-256 hash against SQLite using `crypto.timingSafeEqual`.
-- It rejects batch JSON-RPC arrays and non-object payloads with `400`.
-- It allows 10 methods (6 read-only and 4 contract-owner). Raw wallet spend methods return `403`.
-- It caps request bodies at `2,237,632` bytes (`413`), sets a `30s` upstream timeout, and uses `redirect: "manual"`.
-- It forwards and returns raw JSON bodies without re-serializing them, which keeps `u64` values larger than `2^53 - 1` intact.
-- It rate limits requests to `120/min` on `/rpc/:nodeId`, `30/min` on `/api/nodes*`, and `5/hr` on `POST /api/nodes`.
-
-Backups from `GET /api/nodes/:id/backup` stream a `.tar.gz` of contract and receipt state only, leaving out `wallet.key` and `p2p_identity.key`. Only the exact query parameter `?include_wallet=1` includes key material.
-
 Before accepting node creation requests, the control plane runs `parano1d --check-hardware` and waits for `NODE READY` in stdout (`SSE4.1` and `PCLMULQDQ` on x86-64, or `NEON` and `PMULL` on ARM64).
 
-### Allowed JSON-RPC methods
+### RPC gateway
+
+`POST /rpc/:nodeId` fails closed:
+
+- Compares the bearer token's SHA-256 hash against SQLite using `crypto.timingSafeEqual`.
+- Allows all `parano1d v2.1.0` JSON-RPC methods (chain, mempool, wallet, ABI 3 contracts, and native finance methods such as `paranoid_prepareNativeIntent` and `paranoid_submitTxIntent`) **except** the 6-method denylist below, which returns `403`.
+- Supports JSON-RPC batch arrays of up to `20` calls. Empty (`[]`) and oversized (`> 20`) batches return `400`. If any item in a batch calls a blocked method, the entire batch is rejected with `403`.
+- Caps request bodies at `2,237,632` bytes (`413`), sets a `30s` upstream timeout, and uses `redirect: "manual"`.
+- Forwards and returns raw JSON bodies verbatim without re-serializing them, which keeps `u64` values larger than `2^53 - 1` intact.
+- Rate limits requests to `120/min` on `/rpc/:nodeId`, `30/min` on `/api/nodes*`, and `5/hr` on `POST /api/nodes`.
+
+### Blocked JSON-RPC methods (denylist)
 
 | Category | Methods |
 | :--- | :--- |
-| Read-only (6) | `paranoid_getContractProtocol`, `paranoid_createObject`, `paranoid_getObjectStatus`, `paranoid_getObjectInstances`, `paranoid_verifyReceipt`, `paranoid_verifyObjectReceipt` |
-| Contract owner (4) | `paranoid_walletWatchObject`, `paranoid_walletFundObject`, `paranoid_previewObjectCall`, `paranoid_walletCallObject` |
+| Process control (2) | `stop`, `paranoid_stop` |
+| Mining (4) | `getBlockTemplate`, `submitBlock`, `paranoid_getBlockTemplate`, `paranoid_submitBlock` |
+
+### Node wallet and backups
+
+`GET /api/nodes/:id/status` returns a `wallet` field alongside chain and sync telemetry:
+
+```json
+{
+  "wallet": {
+    "address": "o1...",
+    "balanceMicronoid": "250000000"
+  }
+}
+```
+
+`balanceMicronoid` is a canonical decimal integer string (`1 NOID = 1,000,000 μNOID`), formatted in the UI with `BigInt` math so precision is never lost.
+
+Funding the built-in node wallet is only needed if you want the node itself to fund or deploy ABI 3 contracts. dApps using `paranoid_prepareNativeIntent` and `paranoid_submitTxIntent` sign client-side and only use **01** for RPC and broadcast.
+
+Backups from `GET /api/nodes/:id/backup` stream a `.tar.gz` of contract journals and receipt state only, leaving out `wallet.key` and `p2p_identity.key`. Only the exact query parameter `?include_wallet=1` includes key material.
+
+### Operations API
+
+All `/api/nodes/:id/*` endpoints require `Authorization: Bearer <token>`.
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST /api/nodes` | Provision a node (requires `X-Admin-Key` if `ADMIN_API_KEY` is set). Returns `{ nodeId, rpcUrl, token, expiresAt }`. |
+| `GET /api/nodes/:id/status` | Live chain height, peer count, sync state, expiry, `wallet: { address, balanceMicronoid }`, and per-node RPC `metrics: { totalRequests, errorCount, lastRequestAt }`. |
+| `POST /api/nodes/:id/rotate-token` | Rotates the bearer token atomically and returns `{ token }`. The old token immediately returns `401`. |
+| `GET /api/nodes/:id/logs?tail=100` | Fetches container logs with ANSI codes stripped and secrets/tokens redacted. Positive integer `tail` values are clamped to `1..200` (invalid values return `400`). Returns JSON `{ lines, tail, truncated }`, or raw text when `Accept: text/plain` is sent. |
+| `GET /api/nodes/:id/backup` | Streams `.tar.gz` state archive. Pass `?include_wallet=1` to include `wallet.key` and `p2p_identity.key`. |
+| `DELETE /api/nodes/:id` | Destroys the container and removes its Docker volume. Subsequent RPC calls return `404`. |
+
+### Dashboard (4 tabs)
+
+The **01** web console (`apps/web`) provides:
+
+1. **Overview & Connect** — Telemetry strip, RPC URL and masked bearer token, two-step **Rotate Token**, Clause IDE setup steps, and copyable `curl` and TypeScript `fetch` snippets.
+2. **Node Wallet & Backup** — Copyable deposit address, `NOID` and exact `μNOID` balance readout, ABI 3 funding note, and `.tar.gz` backup download with the opt-in `?include_wallet=1` toggle.
+3. **RPC Playground** — Editable JSON-RPC payload with byte counter, presets (`getContractProtocol`, `getChainInfo`, `prepareNativeIntent`, `Batch (2 calls)`), raw send, and a lossless pretty/raw response viewer.
+4. **Logs & Metrics** — Per-node RPC totals (`Total Requests`, `Error Count`, `Last Request`) and a refreshable container log viewer with `50` / `100` / `200` line tail selector.
+
+The persistent header shows the node status badge, ID, TTL countdown, and a two-step **Destroy Node** confirmation.
 
 ## Repository layout
 
@@ -56,7 +99,7 @@ Before accepting node creation requests, the control plane runs `parano1d --chec
 ├── docker/
 │   └── parano1d-node/   # Real parano1d v2.1.0 image and lightweight mock node image
 ├── packages/
-│   └── shared/          # Shared TypeScript types, RPC allowlist, validation, constants
+│   └── shared/          # Shared TypeScript types, RPC denylist, validation, constants
 └── tests/               # Playwright end-to-end tests
 ```
 
@@ -75,7 +118,7 @@ pnpm -r test
 
 ### Build the Parano1d images
 
-The mock image implements the 10 allowlisted RPCs, the status RPCs, a stub `parano1d-cli`, and seeded files under `/data` for local development and tests:
+The mock image mirrors `parano1d v2.1.0` RPC parity for local development and CI: JSON-RPC batches, contract/wallet/native-intent RPCs, status RPCs, non-destructive stubs for blocked methods (so tests prove the gateway enforces the `403` denylist), a stub `parano1d-cli` (`status`, `peers`, `address`, `balance`), and seeded files under `/data`:
 
 ```bash
 docker build -f docker/parano1d-node/Dockerfile.mock -t noid-cloud/parano1d-node:mock docker/parano1d-node
@@ -101,11 +144,33 @@ ALLOWED_ORIGINS=http://127.0.0.1:5173,http://127.0.0.1:8080 \
 pnpm --filter @noid-cloud/control-plane start
 ```
 
-The UI is at `http://127.0.0.1:8080`. If you want hot reloading while editing the dashboard, run the Vite dev server in another terminal:
+The UI is at `http://127.0.0.1:8080`. For hot reloading while editing the dashboard, run the Vite dev server in another terminal:
 
 ```bash
 pnpm --filter @noid-cloud/web dev
 ```
+
+### Key environment variables
+
+| Variable | Default | Notes |
+| :--- | :--- | :--- |
+| `HOST` / `PORT` | `0.0.0.0` / `8080` | Control-plane bind address and port. |
+| `DATABASE_PATH` | `./data/noid-cloud.db` | SQLite file path. |
+| `STATIC_DIR` | unset | Path to built dashboard (`apps/web/build`). |
+| `ALLOWED_ORIGINS` | `http://127.0.0.1:5173,http://127.0.0.1:8787` | Comma-separated CORS origins (no trailing slashes). |
+| `PUBLIC_BASE_URL` | unset | Public base URL used to construct returned `rpcUrl` values. |
+| `ADMIN_API_KEY` | unset | Optional key required on `POST /api/nodes` (`X-Admin-Key`). |
+| `TRUST_PROXY` | `false` | Trust proxy forwarding headers when running behind Caddy. |
+| `DOCKER_NETWORK` | `noid-cloud-net` | Non-internal bridge network shared with tenant containers. |
+| `PARANO1D_IMAGE` | `noid-cloud/parano1d-node:local` | Real `parano1d` container image tag. |
+| `PARANO1D_MOCK` / `PARANO1D_MOCK_IMAGE` | `false` / `noid-cloud/parano1d-node:mock` | Switch to mock mode and override the mock image tag. |
+| `PARANO1D_NETWORK` | `mainnet` | Network flag passed to `parano1d`. |
+| `MAX_CONCURRENT_NODES` | `5` | Maximum active tenant containers. |
+| `DEFAULT_NODE_TTL_HOURS` | `24` | Default lifetime (`1..72` hours). |
+| `RPC_UPSTREAM_TIMEOUT_MS` | `30000` | Upstream RPC timeout in milliseconds. |
+| `RPC_RATE_LIMIT_PER_MIN` | `120` | Rate limit on `/rpc/:nodeId`. |
+| `API_NODES_RATE_LIMIT_PER_MIN` | `30` | Rate limit on `/api/nodes*`. |
+| `API_CREATE_NODE_RATE_LIMIT_PER_HOUR` | `5` | Rate limit on `POST /api/nodes`. |
 
 ### Run end-to-end tests
 
@@ -116,7 +181,7 @@ pnpm test:e2e
 ## Connecting Clause IDE
 
 1. Set `ALLOWED_ORIGINS` to your Clause IDE origin (or a comma-separated list of origins) with no trailing slashes, for example `https://clause.example.com`.
-2. Launch a node from the dashboard or `POST /api/nodes`. Copy the RPC URL and bearer token when they appear, because the token is only returned once.
+2. Launch a node from the dashboard or `POST /api/nodes`. Copy the RPC URL and bearer token when they appear, because the token is only shown once (you can rotate it later from **Overview & Connect**).
 3. Point Clause at `<rpcUrl>` with the header `Authorization: Bearer <token>`.
 
 Test the endpoint with `curl`:
@@ -128,7 +193,7 @@ curl -sS -X POST "${RPC_URL}" \
   -d '{"jsonrpc":"2.0","id":1,"method":"paranoid_getContractProtocol","params":[]}'
 ```
 
-Blocked methods such as `paranoid_getBalance` return `403`. After you destroy a node with `DELETE /api/nodes/:id`, calls to its RPC URL return `404`.
+Denylisted methods such as `paranoid_stop` and `paranoid_getBlockTemplate` return `403`, both standalone and inside a batch array. After you destroy a node with `DELETE /api/nodes/:id`, calls to its RPC URL return `404`.
 
 ## Deploying to Google Cloud Compute Engine with Caddy
 

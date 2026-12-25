@@ -1,8 +1,15 @@
 #!/usr/bin/env node
 /**
  * Lightweight mock Parano1d node for CI and local testing (zero external deps).
- * Implements all 10 allowlisted Clause RPC methods, the 3 upstream status RPCs,
- * and paranoid_getBalance (to test gateway blocking of non-allowlisted methods).
+ * Mirrors parano1d v2.1.0 RPC parity including:
+ *   - JSON-RPC batch array handling (so proxy/gateway batch rejection is exercised)
+ *   - All 10 allowlisted Clause contract RPC methods (lossless u64 via JSON.rawJSON)
+ *   - Upstream status RPCs (getChainInfo, getPeerCount, getNodeStatus)
+ *   - Wallet & native-intent RPCs (walletStatus, walletActiveAddress, walletGetBalance,
+ *     prepareNativeIntent, submitTxIntent)
+ *   - Blocked/denylisted stubs (paranoid_stop, paranoid_getBlockTemplate,
+ *     paranoid_submitBlock, paranoid_getBalance) so gateway tests prove the gateway
+ *     (not upstream) blocks them with 403.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -107,6 +114,8 @@ const MOCK_TIP_HEIGHT = 12345;
 const MOCK_BEST_HASH = '860e70453390bf8157fd61d0e140ba67b8c69c5a60d5bad19c6d2269adc6973f';
 const MOCK_DIFFICULTY = '0000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
 const MOCK_PEER_COUNT = 4;
+const MOCK_WALLET_ADDRESS = 'o1mock00000000000000000000000000000000000000000000000000000000';
+const MOCK_BALANCE_MICRONOID = '250000000';
 
 /**
  * Parses JSON while preserving any integer literal outside Number.MAX_SAFE_INTEGER
@@ -524,7 +533,77 @@ function handleRpcMethod(method, params) {
         worker_threads: 1,
       };
 
-    // Intentionally present so gateway tests verify non-allowlisted methods are blocked with 403.
+    // Wallet & native-intent RPCs matching parano1d v2.1.0 shapes.
+    case 'paranoid_walletStatus':
+      return {
+        exists: true,
+        address: MOCK_WALLET_ADDRESS,
+        active_index: 0,
+        balance_micronoid: JSON.rawJSON(MOCK_BALANCE_MICRONOID),
+        balance_noid: 250.0,
+        utxo_count: 1,
+        address_count: 1,
+      };
+
+    case 'paranoid_walletActiveAddress':
+      return {
+        address: MOCK_WALLET_ADDRESS,
+        key_index: 0,
+        is_active: true,
+      };
+
+    case 'paranoid_walletGetBalance':
+      return {
+        balance_micronoid: JSON.rawJSON(MOCK_BALANCE_MICRONOID),
+        balance_noid: 250.0,
+        utxo_count: 1,
+        pending_outbound_micronoid: 0,
+        pending_incoming_micronoid: 0,
+        spendable_micronoid: JSON.rawJSON(MOCK_BALANCE_MICRONOID),
+        spendable_noid: 250.0,
+      };
+
+    case 'paranoid_prepareNativeIntent': {
+      const intentInput = Array.isArray(params) ? params[0] : undefined;
+      if (typeof intentInput !== 'string') {
+        throw rpcInvalidParams('paranoid_prepareNativeIntent expects param 0 to be a string');
+      }
+      return {
+        mock: true,
+        intent_hex: sha256Hex(`intent:${intentInput}`),
+        kind: 'native_intent',
+        tx_hex: sha256Hex(`intent-tx:${intentInput}`),
+      };
+    }
+
+    case 'paranoid_submitTxIntent': {
+      const intentHex = Array.isArray(params) ? params[0] : undefined;
+      if (typeof intentHex !== 'string') {
+        throw rpcInvalidParams('paranoid_submitTxIntent expects param 0 to be a string');
+      }
+      return {
+        txid: sha256Hex(`submit-intent:${intentHex}`),
+        accepted: true,
+        mock: true,
+      };
+    }
+
+    // Intentionally present so gateway tests verify blocked/non-allowlisted methods are blocked with 403.
+    case 'paranoid_stop':
+      return { stopped: false, mock: true };
+
+    case 'paranoid_getBlockTemplate':
+      return {
+        template_id: sha256Hex(`template:${MOCK_TIP_HEIGHT}`),
+        height: MOCK_TIP_HEIGHT + 1,
+        previous_hash: MOCK_BEST_HASH,
+        difficulty_target: MOCK_DIFFICULTY,
+        mock: true,
+      };
+
+    case 'paranoid_submitBlock':
+      return { accepted: true, mock: true };
+
     case 'paranoid_getBalance':
       return {
         balance_micronoid: 100_000_000,
@@ -641,11 +720,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (Array.isArray(parsed)) {
-    sendJson(res, 400, {
-      jsonrpc: '2.0',
-      error: { code: -32600, message: 'Invalid Request' },
-      id: null,
-    });
+    if (parsed.length === 0) {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        error: { code: -32600, message: 'Invalid Request' },
+        id: null,
+      });
+      return;
+    }
+    const responses = parsed.map((item) => handleSingleRequest(item));
+    sendJson(res, 200, responses);
     return;
   }
 

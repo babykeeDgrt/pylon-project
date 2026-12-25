@@ -1,6 +1,8 @@
 import {
+	MICRONOID_PER_NOID,
 	MAX_NODE_TTL_HOURS,
 	MIN_NODE_TTL_HOURS,
+	NOID_DECIMALS,
 	validateTtlHours,
 	type HealthResponse,
 	type NodeStatus
@@ -33,8 +35,202 @@ export interface StatusDisplay {
 	description: string;
 }
 
+export interface RpcPlaygroundPreset {
+	id: string;
+	label: string;
+	method: string;
+	description: string;
+	payload: string;
+}
+
+export const RPC_PLAYGROUND_PRESETS: readonly RpcPlaygroundPreset[] = [
+	{
+		id: 'getContractProtocol',
+		label: 'getContractProtocol',
+		method: 'paranoid_getContractProtocol',
+		description: 'Fetch active contract protocol version and parameters.',
+		payload: JSON.stringify(
+			{
+				jsonrpc: '2.0',
+				id: 1,
+				method: 'paranoid_getContractProtocol',
+				params: []
+			},
+			null,
+			2
+		)
+	},
+	{
+		id: 'getChainInfo',
+		label: 'getChainInfo',
+		method: 'paranoid_getChainInfo',
+		description: 'Read current chain height, peer count, and sync status.',
+		payload: JSON.stringify(
+			{
+				jsonrpc: '2.0',
+				id: 1,
+				method: 'paranoid_getChainInfo',
+				params: []
+			},
+			null,
+			2
+		)
+	},
+	{
+		id: 'prepareNativeIntent',
+		label: 'prepareNativeIntent',
+		method: 'paranoid_prepareNativeIntent',
+		description: 'Prepare a native intent. Param 0 must be an encoded intent string.',
+		payload: JSON.stringify(
+			{
+				jsonrpc: '2.0',
+				id: 1,
+				method: 'paranoid_prepareNativeIntent',
+				params: ['<native-intent-payload>']
+			},
+			null,
+			2
+		)
+	},
+	{
+		id: 'batchDemo',
+		label: 'Batch (2 calls)',
+		method: 'batch',
+		description: 'Execute paranoid_getChainInfo and paranoid_getContractProtocol in one batch.',
+		payload: JSON.stringify(
+			[
+				{ jsonrpc: '2.0', id: 1, method: 'paranoid_getChainInfo', params: [] },
+				{ jsonrpc: '2.0', id: 2, method: 'paranoid_getContractProtocol', params: [] }
+			],
+			null,
+			2
+		)
+	}
+] as const;
+
 function isNonEmptyString(value: unknown): value is string {
 	return typeof value === 'string' && value.trim().length > 0;
+}
+
+function groupDigitsWithCommas(digits: string): string {
+	return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function normalizeUnsignedIntegerString(raw: string | null | undefined): string | null {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) return null;
+	return trimmed;
+}
+
+/**
+ * Formats an unsigned integer μNOID decimal string as NOID using pure `BigInt` math.
+ * Zero floating-point conversion occurs so full `u64` precision is preserved.
+ */
+export function formatMicronoidAsNoid(balanceMicronoid: string | null | undefined): string {
+	const normalized = normalizeUnsignedIntegerString(balanceMicronoid);
+	if (normalized === null) return '—';
+
+	const amount = BigInt(normalized);
+	const whole = amount / MICRONOID_PER_NOID;
+	const fractional = amount % MICRONOID_PER_NOID;
+	const groupedWhole = groupDigitsWithCommas(whole.toString());
+
+	if (fractional === 0n) {
+		return `${groupedWhole} NOID`;
+	}
+
+	const fractionalDigits = fractional.toString().padStart(NOID_DECIMALS, '0').replace(/0+$/, '');
+	return `${groupedWhole}.${fractionalDigits} NOID`;
+}
+
+/**
+ * Formats an unsigned integer μNOID decimal string with comma grouping using pure string math.
+ */
+export function formatMicronoidRaw(balanceMicronoid: string | null | undefined): string {
+	const normalized = normalizeUnsignedIntegerString(balanceMicronoid);
+	if (normalized === null) return '—';
+
+	const canonical = normalized.replace(/^0+(?=\d)/, '');
+	return `${groupDigitsWithCommas(canonical)} μNOID`;
+}
+
+/**
+ * Pretty-prints valid JSON without re-serializing parsed numbers, preserving exact `u64` digits.
+ * Returns the original text untouched if it is not valid JSON.
+ */
+export function formatJsonLossless(rawText: string, indentUnit = '  '): string {
+	const trimmed = rawText.trim();
+	if (!trimmed) return rawText;
+	try {
+		JSON.parse(trimmed);
+	} catch {
+		return rawText;
+	}
+
+	let out = '';
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+
+	const writeIndent = () => {
+		out += indentUnit.repeat(depth);
+	};
+
+	for (let i = 0; i < trimmed.length; i++) {
+		const ch = trimmed[i];
+		if (inString) {
+			out += ch;
+			if (escaped) {
+				escaped = false;
+			} else if (ch === '\\') {
+				escaped = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+
+		if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+			continue;
+		}
+
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+		} else if (ch === '{' || ch === '[') {
+			let j = i + 1;
+			while (
+				j < trimmed.length &&
+				(trimmed[j] === ' ' || trimmed[j] === '\t' || trimmed[j] === '\n' || trimmed[j] === '\r')
+			) {
+				j++;
+			}
+			const closing = ch === '{' ? '}' : ']';
+			if (j < trimmed.length && trimmed[j] === closing) {
+				out += ch + closing;
+				i = j;
+			} else {
+				depth++;
+				out += ch + '\n';
+				writeIndent();
+			}
+		} else if (ch === '}' || ch === ']') {
+			depth = Math.max(0, depth - 1);
+			out += '\n';
+			writeIndent();
+			out += ch;
+		} else if (ch === ',') {
+			out += ',\n';
+			writeIndent();
+		} else if (ch === ':') {
+			out += ': ';
+		} else {
+			out += ch;
+		}
+	}
+
+	return out;
 }
 
 /**
@@ -116,7 +312,7 @@ export function formatTimestamp(iso: string): string {
 }
 
 /**
- * Formats a nullable numeric metric (block height or peer count).
+ * Formats a nullable numeric metric (block height, peer count, or request count).
  */
 export function formatMetric(value: number | null | undefined): string {
 	if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -143,7 +339,7 @@ export function buildApiUrl(path: string, apiBaseUrl?: string): string {
 }
 
 /**
- * Resolves a node `rpcUrl` to a full absolute URL suitable for Clause IDE and `curl`.
+ * Resolves a node `rpcUrl` to a full absolute URL suitable for Clause IDE, SDKs, and `curl`.
  * Preserves already-absolute URLs as returned by the control plane.
  */
 export function resolveAbsoluteRpcUrl(
@@ -179,6 +375,30 @@ export function buildCurlSnippet(rpcUrl: string, token: string): string {
 		`  -H ${escapeShellSingleQuoted(`Authorization: Bearer ${token}`)} \\`,
 		`  -H 'Content-Type: application/json' \\`,
 		`  -d '${payload}'`
+	].join('\n');
+}
+
+/**
+ * Builds a copyable TypeScript `fetch` snippet calling `paranoid_getContractProtocol`.
+ * Reads the response as text to preserve lossless `u64` integer values.
+ */
+export function buildTypeScriptSnippet(rpcUrl: string, token: string): string {
+	return [
+		`const res = await fetch(${JSON.stringify(rpcUrl)}, {`,
+		`  method: 'POST',`,
+		`  headers: {`,
+		`    Authorization: ${JSON.stringify(`Bearer ${token}`)},`,
+		`    'Content-Type': 'application/json',`,
+		`  },`,
+		`  body: JSON.stringify({`,
+		`    jsonrpc: '2.0',`,
+		`    id: 1,`,
+		`    method: 'paranoid_getContractProtocol',`,
+		`    params: [],`,
+		`  }),`,
+		`});`,
+		`const rawJson = await res.text();`,
+		`console.log(res.status, rawJson);`
 	].join('\n');
 }
 

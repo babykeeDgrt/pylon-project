@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+	RPC_PLAYGROUND_PRESETS,
 	buildApiUrl,
 	buildCurlSnippet,
+	buildTypeScriptSnippet,
 	extractBackupFilename,
 	formatCountdown,
+	formatJsonLossless,
+	formatMicronoidAsNoid,
+	formatMicronoidRaw,
 	getStatusDisplay,
 	isMockMode,
 	parseActiveNodeSession,
@@ -182,5 +187,79 @@ describe('validateTtlInput', () => {
 		expect(validateTtlInput('73').valid).toBe(false);
 		expect(validateTtlInput('12.5').valid).toBe(false);
 		expect(validateTtlInput('').valid).toBe(false);
+	});
+});
+
+describe('BigInt NOID formatting', () => {
+	it('formats μNOID balances to NOID without floating-point loss', () => {
+		expect(formatMicronoidAsNoid(null)).toBe('—');
+		expect(formatMicronoidAsNoid(undefined)).toBe('—');
+		expect(formatMicronoidAsNoid('')).toBe('—');
+		expect(formatMicronoidAsNoid('-5')).toBe('—');
+		expect(formatMicronoidAsNoid('1.5')).toBe('—');
+		expect(formatMicronoidAsNoid('abc')).toBe('—');
+		expect(formatMicronoidAsNoid('0')).toBe('0 NOID');
+		expect(formatMicronoidAsNoid('250000000')).toBe('250 NOID');
+		expect(formatMicronoidAsNoid('1500000')).toBe('1.5 NOID');
+		expect(formatMicronoidAsNoid('1')).toBe('0.000001 NOID');
+		expect(formatMicronoidAsNoid('18446744073709551615')).toBe(
+			'18,446,744,073,709.551615 NOID'
+		);
+	});
+
+	it('formats exact raw μNOID strings with comma grouping', () => {
+		expect(formatMicronoidRaw(null)).toBe('—');
+		expect(formatMicronoidRaw(undefined)).toBe('—');
+		expect(formatMicronoidRaw('not-a-number')).toBe('—');
+		expect(formatMicronoidRaw('0')).toBe('0 μNOID');
+		expect(formatMicronoidRaw('0000')).toBe('0 μNOID');
+		expect(formatMicronoidRaw('250000000')).toBe('250,000,000 μNOID');
+		expect(formatMicronoidRaw('18446744073709551615')).toBe(
+			'18,446,744,073,709,551,615 μNOID'
+		);
+	});
+});
+
+describe('buildTypeScriptSnippet & RPC_PLAYGROUND_PRESETS', () => {
+	it('builds a safe TypeScript fetch snippet calling paranoid_getContractProtocol', () => {
+		const snippet = buildTypeScriptSnippet('https://rpc.example.com/rpc/n1', 'tok"123');
+		expect(snippet).toContain('await fetch("https://rpc.example.com/rpc/n1"');
+		expect(snippet).toContain('Authorization: "Bearer tok\\"123"');
+		expect(snippet).toContain("method: 'paranoid_getContractProtocol'");
+		expect(snippet).toContain('await res.text()');
+	});
+
+	it('includes valid JSON presets for parano1d v2.1.0 methods and batch', () => {
+		const ids = RPC_PLAYGROUND_PRESETS.map((p) => p.id);
+		expect(ids).toContain('getContractProtocol');
+		expect(ids).toContain('getChainInfo');
+		expect(ids).toContain('prepareNativeIntent');
+		expect(ids).toContain('batchDemo');
+
+		for (const preset of RPC_PLAYGROUND_PRESETS) {
+			expect(() => JSON.parse(preset.payload)).not.toThrow();
+		}
+
+		const intentPreset = RPC_PLAYGROUND_PRESETS.find((p) => p.id === 'prepareNativeIntent');
+		const parsedIntent = JSON.parse(intentPreset!.payload) as { method: string; params: unknown[] };
+		expect(parsedIntent.method).toBe('paranoid_prepareNativeIntent');
+		expect(typeof parsedIntent.params[0]).toBe('string');
+
+		const batchPreset = RPC_PLAYGROUND_PRESETS.find((p) => p.id === 'batchDemo');
+		const parsedBatch = JSON.parse(batchPreset!.payload) as unknown[];
+		expect(Array.isArray(parsedBatch)).toBe(true);
+		expect(parsedBatch).toHaveLength(2);
+	});
+});
+
+describe('formatJsonLossless', () => {
+	it('pretty-prints JSON while preserving exact u64 integer digits', () => {
+		const raw = '{"jsonrpc":"2.0","id":1,"result":{"max":18446744073709551615,"nested":{},"list":[]}}';
+		const formatted = formatJsonLossless(raw);
+		expect(formatted).toContain('"max": 18446744073709551615');
+		expect(formatted).not.toContain('18446744073709552000');
+		expect(formatted).toContain('"nested": {}');
+		expect(formatted).toContain('"list": []');
+		expect(formatJsonLossless('not valid json')).toBe('not valid json');
 	});
 });

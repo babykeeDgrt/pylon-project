@@ -2,13 +2,17 @@ import { randomUUID } from 'node:crypto';
 import {
   validateTtlHours,
   type CreateNodeResponse,
+  type NodeLogsResponse,
   type NodeRecord,
   type NodeStatusResponse,
+  type RotateTokenResponse,
 } from '@noid-cloud/shared';
 import type { AppConfig } from '../config.js';
 import type { NodesRepository } from '../db/nodes-repository.js';
+import { sanitizeLogLines } from '../security/redact.js';
 import { generateBearerToken, hashToken } from '../security/tokens.js';
 import {
+  clampLogTail,
   formatNodeContainerName,
   formatNodeVolumeName,
   type DockerClient,
@@ -215,7 +219,59 @@ export class NodeProvisionerService {
     if (!node || node.status === 'destroyed' || Date.parse(node.expiresAt) <= this.now().getTime()) {
       throw new NodeNotFoundError(nodeId);
     }
-    return pollNodeStatus(node, this.docker, this.fetchImpl);
+    const status = await pollNodeStatus(node, this.docker, this.fetchImpl);
+    return {
+      ...status,
+      metrics: this.repo.getRpcMetrics(nodeId),
+    };
+  }
+
+  /**
+   * Generates a fresh 32-byte Bearer token, atomically replaces the stored SHA-256 hash
+   * for a live non-expired node, and returns the new plaintext token once.
+   */
+  rotateToken(nodeId: string): RotateTokenResponse {
+    const node = this.repo.findById(nodeId);
+    if (!node || node.status === 'destroyed' || Date.parse(node.expiresAt) <= this.now().getTime()) {
+      throw new NodeNotFoundError(nodeId);
+    }
+    const token = this.generateToken();
+    const tokenHash = hashToken(token);
+    const updated = this.repo.updateTokenHash(nodeId, tokenHash);
+    if (!updated) {
+      throw new NodeNotFoundError(nodeId);
+    }
+    return { token };
+  }
+
+  /**
+   * Reads, strips ANSI codes, and redacts secrets from the node container's recent logs.
+   */
+  async getLogs(
+    nodeId: string,
+    tail: number,
+    knownSecrets?: readonly string[],
+  ): Promise<NodeLogsResponse> {
+    const node = this.repo.findById(nodeId);
+    if (!node || node.status === 'destroyed' || Date.parse(node.expiresAt) <= this.now().getTime()) {
+      throw new NodeNotFoundError(nodeId);
+    }
+    if (!node.containerId) {
+      throw new NodeNotReadyError(nodeId);
+    }
+    const clampedTail = clampLogTail(tail);
+    const fetchTail = clampedTail < 200 ? clampedTail + 1 : clampedTail;
+    const raw = await this.docker.getContainerLogs(node.containerId, fetchTail);
+    const sanitized = sanitizeLogLines(raw, knownSecrets);
+    const truncated =
+      clampedTail < 200 ? sanitized.length > clampedTail : sanitized.length >= clampedTail;
+    const lines =
+      sanitized.length > clampedTail ? sanitized.slice(sanitized.length - clampedTail) : sanitized;
+    return {
+      lines,
+      tail: clampedTail,
+      truncated,
+    };
   }
 
   async hasBackupState(nodeId: string): Promise<boolean> {

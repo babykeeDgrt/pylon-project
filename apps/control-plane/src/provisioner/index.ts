@@ -6,14 +6,18 @@ export {
   defaultDockerRunner,
   assertSafeDockerName,
   assertSafeDockerImage,
+  clampLogTail,
   formatNodeContainerName,
   formatNodeVolumeName,
+  parseJsonLosslessU64,
+  parseU64Field,
   type DockerExecOptions,
   type DockerExecResult,
   type DockerSpawnResult,
   type DockerRunner,
   type ContainerInspectInfo,
   type CliStatusResult,
+  type CliWalletResult,
   type RunNodeContainerOptions,
 } from './docker.js';
 

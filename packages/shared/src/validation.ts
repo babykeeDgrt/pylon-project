@@ -1,14 +1,11 @@
 import {
-  ALLOWED_RPC_METHODS,
-  CONTRACT_OWNER_RPC_METHOD_SET,
+  BLOCKED_RPC_METHODS,
   DEFAULT_NODE_TTL_HOURS,
   MAX_NODE_TTL_HOURS,
+  MAX_RPC_BATCH_SIZE,
   MAX_U64,
   MIN_NODE_TTL_HOURS,
-  READ_ONLY_RPC_METHOD_SET,
-  type AllowedRpcMethod,
-  type ContractOwnerRpcMethod,
-  type ReadOnlyRpcMethod,
+  type BlockedRpcMethod,
 } from './constants.js';
 import {
   NODE_STATUSES,
@@ -32,18 +29,8 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return proto === Object.prototype || proto === null;
 }
 
-export function isAllowedRpcMethod(method: unknown): method is AllowedRpcMethod {
-  return typeof method === 'string' && ALLOWED_RPC_METHODS.has(method as AllowedRpcMethod);
-}
-
-export function isReadOnlyRpcMethod(method: unknown): method is ReadOnlyRpcMethod {
-  return typeof method === 'string' && READ_ONLY_RPC_METHOD_SET.has(method as ReadOnlyRpcMethod);
-}
-
-export function isContractOwnerRpcMethod(method: unknown): method is ContractOwnerRpcMethod {
-  return (
-    typeof method === 'string' && CONTRACT_OWNER_RPC_METHOD_SET.has(method as ContractOwnerRpcMethod)
-  );
+export function isBlockedRpcMethod(method: unknown): method is BlockedRpcMethod {
+  return typeof method === 'string' && BLOCKED_RPC_METHODS.has(method as BlockedRpcMethod);
 }
 
 export function isNodeStatus(value: unknown): value is NodeStatus {
@@ -146,6 +133,64 @@ export function parseJsonRpcRequest(body: unknown): ParseJsonRpcRequestResult {
     request.id = body.id;
   }
   return { ok: true, request };
+}
+
+export type ParseJsonRpcPayloadResult =
+  | { ok: true; kind: 'single'; request: JsonRpcRequest }
+  | { ok: true; kind: 'batch'; requests: JsonRpcRequest[] }
+  | {
+      ok: false;
+      code: 'invalid_request' | 'empty_batch' | 'batch_too_large';
+      error: string;
+    };
+
+/**
+ * Validates an already-parsed JSON value as either a single JSON-RPC 2.0 request object
+ * or a bounded JSON-RPC 2.0 batch array.
+ */
+export function parseJsonRpcPayload(
+  body: unknown,
+  maxBatchSize: number = MAX_RPC_BATCH_SIZE,
+): ParseJsonRpcPayloadResult {
+  if (Array.isArray(body)) {
+    if (body.length === 0) {
+      return {
+        ok: false,
+        code: 'empty_batch',
+        error: 'JSON-RPC batch array must not be empty',
+      };
+    }
+    if (body.length > maxBatchSize) {
+      return {
+        ok: false,
+        code: 'batch_too_large',
+        error: `JSON-RPC batch exceeds maximum of ${maxBatchSize} requests`,
+      };
+    }
+    const requests: JsonRpcRequest[] = [];
+    for (let i = 0; i < body.length; i += 1) {
+      const parsed = parseJsonRpcRequest(body[i]);
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          code: 'invalid_request',
+          error: `Invalid JSON-RPC request at batch index ${i}: ${parsed.error}`,
+        };
+      }
+      requests.push(parsed.request);
+    }
+    return { ok: true, kind: 'batch', requests };
+  }
+
+  const parsed = parseJsonRpcRequest(body);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      error: parsed.error,
+    };
+  }
+  return { ok: true, kind: 'single', request: parsed.request };
 }
 
 /**

@@ -21,6 +21,7 @@ function createHarness(options: {
   apiNodesRateLimitPerMin?: number;
   apiCreateNodeRateLimitPerHour?: number;
   existingBackupPaths?: readonly string[];
+  containerLogs?: { stdout: string; stderr?: string };
   now?: () => number;
   fetchImpl?: typeof fetch;
 } = {}) {
@@ -53,6 +54,12 @@ function createHarness(options: {
         const paths = options.existingBackupPaths ?? [];
         return { stdout: paths.length > 0 ? `${paths.join('\n')}\n` : '', stderr: '' };
       }
+      if (args[0] === 'logs') {
+        return {
+          stdout: options.containerLogs?.stdout ?? '',
+          stderr: options.containerLogs?.stderr ?? '',
+        };
+      }
       return { stdout: '', stderr: '' };
     },
     spawn(args) {
@@ -78,6 +85,11 @@ function createHarness(options: {
       }
       if (body.method === 'paranoid_getNodeStatus') {
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { synced: true } }));
+      }
+      if (body.method === 'paranoid_walletStatus') {
+        return new Response(
+          '{"jsonrpc":"2.0","id":1,"result":{"exists":true,"address":"o1statuswallet","balance_micronoid":18446744073709551615}}',
+        );
       }
       return new Response('', { status: 404 });
     });
@@ -269,6 +281,9 @@ describe('/api/nodes routes', () => {
       ).status,
     ).toBe(404);
 
+    repo.recordRpcMetric(nodeId, false, '2026-06-01T12:00:01.000Z');
+    repo.recordRpcMetric(nodeId, true, '2026-06-01T12:00:02.000Z');
+
     const ok = await app.request(`/api/nodes/${nodeId}/status`, {
       headers: { Authorization: `Bearer ${token}`, Origin: 'http://127.0.0.1:5173' },
     });
@@ -280,6 +295,15 @@ describe('/api/nodes routes', () => {
       peers: 5,
       synced: true,
       expiresAt: '2026-06-02T12:00:00.000Z',
+      wallet: {
+        address: 'o1statuswallet',
+        balanceMicronoid: '18446744073709551615',
+      },
+      metrics: {
+        totalRequests: 2,
+        errorCount: 1,
+        lastRequestAt: '2026-06-01T12:00:02.000Z',
+      },
     });
 
     const expToken = generateBearerToken();
@@ -439,5 +463,131 @@ describe('/api/nodes routes', () => {
     });
     expect(over30.status).toBe(429);
     expect(over30.headers.get('retry-after')).toBeTruthy();
+  });
+
+  it('rotates Bearer token immediately invalidating the previous token', async () => {
+    const { app } = setup();
+
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token: oldToken } = (await createRes.json()) as { nodeId: string; token: string };
+
+    expect((await app.request(`/api/nodes/${nodeId}/rotate-token`, { method: 'POST' })).status).toBe(401);
+
+    const rotateRes = await app.request(`/api/nodes/${nodeId}/rotate-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${oldToken}`, Origin: 'http://127.0.0.1:5173' },
+    });
+    expect(rotateRes.status).toBe(200);
+    expect(rotateRes.headers.get('cache-control')).toBe('no-store');
+    expect(rotateRes.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+    const { token: newToken } = (await rotateRes.json()) as { token: string };
+    expect(newToken).not.toBe(oldToken);
+    expect(newToken.length).toBeGreaterThanOrEqual(40);
+
+    // Old token is immediately invalid.
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/status`, {
+          headers: { Authorization: `Bearer ${oldToken}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/rotate-token`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${oldToken}` },
+        })
+      ).status,
+    ).toBe(401);
+
+    // New token works.
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/status`, {
+          headers: { Authorization: `Bearer ${newToken}` },
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it('serves sanitized container logs as JSON or text/plain with tail validation and redaction', async () => {
+    const blockHash = '860e7045a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c';
+    const { app, dockerCalls } = setup({
+      containerLogs: {
+        stdout: `\x1b[32mbooted\x1b[0m tip=${blockHash}\n`,
+        stderr: 'Authorization: Bearer supersecretvalue999\n',
+      },
+    });
+
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
+
+    expect((await app.request(`/api/nodes/${nodeId}/logs`)).status).toBe(401);
+
+    for (const badTail of ['0', '-5', 'abc', '1.5', '']) {
+      const badRes = await app.request(`/api/nodes/${nodeId}/logs?tail=${encodeURIComponent(badTail)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(badRes.status, `expected 400 for tail=${badTail}`).toBe(400);
+    }
+
+    const jsonRes = await app.request(`/api/nodes/${nodeId}/logs?tail=999`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get('cache-control')).toBe('no-store');
+    expect(await jsonRes.json()).toEqual({
+      lines: [`booted tip=${blockHash}`, 'Authorization: Bearer [REDACTED]'],
+      tail: 200,
+      truncated: false,
+    });
+    expect(dockerCalls.filter((c) => c.args[0] === 'logs').at(-1)?.args.slice(0, 3)).toEqual([
+      'logs',
+      '--tail',
+      '200',
+    ]);
+
+    const plainRes = await app.request(`/api/nodes/${nodeId}/logs`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'text/plain' },
+    });
+    expect(plainRes.status).toBe(200);
+    expect(plainRes.headers.get('content-type')).toContain('text/plain');
+    expect(await plainRes.text()).toBe(
+      `booted tip=${blockHash}\nAuthorization: Bearer [REDACTED]`,
+    );
+    expect(dockerCalls.filter((c) => c.args[0] === 'logs').at(-1)?.args.slice(0, 3)).toEqual([
+      'logs',
+      '--tail',
+      '101',
+    ]);
+  });
+
+  it('redacts the caller node token when it appears verbatim in container logs', async () => {
+    const { app, repo } = setup();
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
+
+    // Swap in a second app instance sharing the node record where logs echo `token`.
+    const leaking = setup({
+      containerLogs: { stdout: `leaked ${token} here\n` },
+    });
+    leaking.repo.create({
+      id: nodeId,
+      containerId: 'cid-leak',
+      volumeName: 'noid-node-leak',
+      internalHost: '172.18.0.50',
+      tokenHash: hashToken(token),
+      status: 'running',
+      expiresAt: '2026-06-02T12:00:00.000Z',
+    });
+
+    const res = await leaking.app.request(`/api/nodes/${nodeId}/logs`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { lines: string[] };
+    expect(body.lines).toEqual(['leaked [REDACTED] here']);
+    expect(repo.findById(nodeId)).not.toBeNull();
   });
 });

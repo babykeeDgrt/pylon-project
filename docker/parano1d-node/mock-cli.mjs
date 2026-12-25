@@ -6,6 +6,8 @@
  *   --help / -h
  *   [-r|--rpc URL] [-j|--json] [--rpc-timeout SECONDS] status
  *   [-r|--rpc URL] [-j|--json] [--rpc-timeout SECONDS] peers
+ *   [-r|--rpc URL] [-j|--json] [--rpc-timeout SECONDS] address
+ *   [-r|--rpc URL] [-j|--json] [--rpc-timeout SECONDS] balance
  */
 
 const args = process.argv.slice(2);
@@ -24,7 +26,7 @@ for (let i = 0; i < args.length; i += 1) {
   }
   if (arg === '-h' || arg === '--help') {
     console.log('Mock parano1d / parano1d-cli');
-    console.log('Usage: parano1d-cli [-r|--rpc URL] [-j|--json] [--rpc-timeout SECONDS] <status|peers>');
+    console.log('Usage: parano1d-cli [-r|--rpc URL] [-j|--json] [--rpc-timeout SECONDS] <status|peers|address|balance>');
     console.log('       parano1d --check-hardware');
     process.exit(0);
   }
@@ -125,7 +127,27 @@ try {
     process.exit(0);
   }
 
-  console.error(`ERROR: unknown command '${command ?? ''}' (supported: status, peers)`);
+  if (command === 'address') {
+    const active = await rpcCall('paranoid_walletActiveAddress');
+    if (asJson) {
+      console.log(JSON.stringify(active));
+    } else {
+      console.log(active.address);
+    }
+    process.exit(0);
+  }
+
+  if (command === 'balance') {
+    const balance = await rpcCall('paranoid_walletGetBalance');
+    if (asJson) {
+      console.log(JSON.stringify(balance));
+    } else {
+      console.log(`balance: ${balance.balance_noid} NOID (${balance.balance_micronoid} μNOID)`);
+    }
+    process.exit(0);
+  }
+
+  console.error(`ERROR: unknown command '${command ?? ''}' (supported: status, peers, address, balance)`);
   process.exit(2);
 } catch (err) {
   console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);

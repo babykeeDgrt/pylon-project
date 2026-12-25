@@ -1,8 +1,12 @@
 /**
- * Shared constants and RPC allowlist for noid-cloud.
+ * Shared constants and RPC denylist for 01 (Parano1d NaaS).
  */
 
 export const MAX_RPC_BODY_BYTES = 2_237_632;
+export const MAX_RPC_BATCH_SIZE = 20;
+
+export const NOID_DECIMALS = 6;
+export const MICRONOID_PER_NOID = 1_000_000n;
 
 export const DEFAULT_NODE_TTL_HOURS = 24;
 export const MIN_NODE_TTL_HOURS = 1;
@@ -30,43 +34,29 @@ export const API_NODES_RATE_LIMIT_PER_MIN = 30;
 export const API_CREATE_NODE_RATE_LIMIT_PER_HOUR = 5;
 
 export const NODE_CUSTODY_NOTICE =
-  'Ephemeral Dev/Staging Node — do not fund with mainnet or production funds.';
+  '01 Ephemeral Dev/Staging Node — do not fund with mainnet or production funds.';
 
-export const READ_ONLY_RPC_METHODS = [
-  'paranoid_getContractProtocol',
-  'paranoid_createObject',
-  'paranoid_getObjectStatus',
-  'paranoid_getObjectInstances',
-  'paranoid_verifyReceipt',
-  'paranoid_verifyObjectReceipt',
+export const BLOCKED_PROCESS_RPC_METHODS = ['stop', 'paranoid_stop'] as const;
+
+export const BLOCKED_MINING_RPC_METHODS = [
+  'getBlockTemplate',
+  'submitBlock',
+  'paranoid_getBlockTemplate',
+  'paranoid_submitBlock',
 ] as const;
 
-export const CONTRACT_OWNER_RPC_METHODS = [
-  'paranoid_walletWatchObject',
-  'paranoid_walletFundObject',
-  'paranoid_previewObjectCall',
-  'paranoid_walletCallObject',
+export type BlockedProcessRpcMethod = (typeof BLOCKED_PROCESS_RPC_METHODS)[number];
+export type BlockedMiningRpcMethod = (typeof BLOCKED_MINING_RPC_METHODS)[number];
+export type BlockedRpcMethod = BlockedProcessRpcMethod | BlockedMiningRpcMethod;
+
+export const BLOCKED_RPC_METHODS_LIST: readonly BlockedRpcMethod[] = [
+  ...BLOCKED_PROCESS_RPC_METHODS,
+  ...BLOCKED_MINING_RPC_METHODS,
 ] as const;
 
-export type ReadOnlyRpcMethod = (typeof READ_ONLY_RPC_METHODS)[number];
-export type ContractOwnerRpcMethod = (typeof CONTRACT_OWNER_RPC_METHODS)[number];
-export type AllowedRpcMethod = ReadOnlyRpcMethod | ContractOwnerRpcMethod;
-
-export const ALLOWED_RPC_METHODS_LIST: readonly AllowedRpcMethod[] = [
-  ...READ_ONLY_RPC_METHODS,
-  ...CONTRACT_OWNER_RPC_METHODS,
-] as const;
-
-export const ALLOWED_RPC_METHODS: ReadonlySet<AllowedRpcMethod> = new Set<AllowedRpcMethod>(
-  ALLOWED_RPC_METHODS_LIST,
+export const BLOCKED_RPC_METHODS: ReadonlySet<BlockedRpcMethod> = new Set<BlockedRpcMethod>(
+  BLOCKED_RPC_METHODS_LIST,
 );
-
-export const READ_ONLY_RPC_METHOD_SET: ReadonlySet<ReadOnlyRpcMethod> = new Set<ReadOnlyRpcMethod>(
-  READ_ONLY_RPC_METHODS,
-);
-
-export const CONTRACT_OWNER_RPC_METHOD_SET: ReadonlySet<ContractOwnerRpcMethod> =
-  new Set<ContractOwnerRpcMethod>(CONTRACT_OWNER_RPC_METHODS);
 
 export const MAX_U64 = 18_446_744_073_709_551_615n;
 

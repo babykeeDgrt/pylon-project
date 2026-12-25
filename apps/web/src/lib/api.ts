@@ -2,7 +2,9 @@ import type {
 	CreateNodeRequest,
 	CreateNodeResponse,
 	HealthResponse,
-	NodeStatusResponse
+	NodeLogsResponse,
+	NodeStatusResponse,
+	RotateTokenResponse
 } from '@noid-cloud/shared';
 import { buildApiUrl, extractBackupFilename } from './format';
 
@@ -79,6 +81,12 @@ function resolveFetch(fetchImpl?: typeof fetch): typeof fetch {
 	return fetchImpl ?? globalThis.fetch;
 }
 
+function nowMilliseconds(): number {
+	return typeof performance !== 'undefined' && typeof performance.now === 'function'
+		? performance.now()
+		: Date.now();
+}
+
 export interface ApiRequestOptions {
 	apiBaseUrl?: string;
 	fetchImpl?: typeof fetch;
@@ -98,7 +106,7 @@ export async function fetchHealth(options: ApiRequestOptions = {}): Promise<Heal
 		});
 	} catch (err) {
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
-		throw new ApiError(0, 'Unable to reach the control plane (/health).');
+		throw new ApiError(0, 'Unable to reach the 01 control plane (/health).');
 	}
 
 	// Control plane returns 503 with a JSON HealthResponse body when DB or hardware gate fails.
@@ -151,7 +159,7 @@ export async function createNode(options: CreateNodeOptions = {}): Promise<Creat
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
 		throw new ApiError(
 			0,
-			'Network error while launching node. Confirm the control plane is running and reachable.'
+			'Network error while launching node. Confirm the 01 control plane is running and reachable.'
 		);
 	}
 
@@ -203,6 +211,129 @@ export async function fetchNodeStatus(
 	}
 
 	return (await response.json()) as NodeStatusResponse;
+}
+
+export async function rotateNodeToken(
+	nodeId: string,
+	currentToken: string,
+	options: ApiRequestOptions = {}
+): Promise<RotateTokenResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl(
+		`/api/nodes/${encodeURIComponent(nodeId)}/rotate-token`,
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${currentToken}`,
+				Accept: 'application/json'
+			},
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while rotating bearer token.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Token rotation failed (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as RotateTokenResponse;
+}
+
+export async function fetchNodeLogs(
+	nodeId: string,
+	token: string,
+	tail: number = 100,
+	options: ApiRequestOptions = {}
+): Promise<NodeLogsResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const query = `?tail=${encodeURIComponent(String(tail))}`;
+	const url = buildApiUrl(
+		`/api/nodes/${encodeURIComponent(nodeId)}/logs${query}`,
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'GET',
+			headers: {
+				Authorization: `Bearer ${token}`,
+				Accept: 'application/json'
+			},
+			cache: 'no-store',
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Unable to reach container logs endpoint.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Log fetch failed (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as NodeLogsResponse;
+}
+
+export interface SendNodeRpcResult {
+	status: number;
+	bodyText: string;
+	ok: boolean;
+	durationMs: number;
+}
+
+/**
+ * Sends a raw JSON-RPC payload verbatim and returns the raw response body text verbatim,
+ * preserving lossless `u64` integer values on both request and response.
+ */
+export async function sendNodeRpc(
+	rpcUrl: string,
+	token: string,
+	rawBody: string,
+	options: ApiRequestOptions = {}
+): Promise<SendNodeRpcResult> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const startedAt = nowMilliseconds();
+	let response: Response;
+	try {
+		response = await doFetch(rpcUrl, {
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${token}`,
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: rawBody,
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while sending JSON-RPC request.');
+	}
+
+	const bodyText = await response.text();
+	const durationMs = Math.max(0, Math.round(nowMilliseconds() - startedAt));
+	return {
+		status: response.status,
+		bodyText,
+		ok: response.ok,
+		durationMs
+	};
 }
 
 export interface DownloadBackupResult {

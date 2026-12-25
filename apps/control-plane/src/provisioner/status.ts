@@ -1,10 +1,14 @@
 import { isIPv6 } from 'node:net';
-import type { NodeRecord, NodeStatusResponse } from '@noid-cloud/shared';
-import type { DockerClient } from './docker.js';
+import type { NodeRecord, NodeStatusResponse, NodeWalletInfo } from '@noid-cloud/shared';
+import { parseJsonLosslessU64, parseU64Field, type DockerClient } from './docker.js';
 
 const STATUS_RPC_TIMEOUT_MS = 5_000;
 const SAFE_HOST_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/;
 const MAX_HOST_LENGTH = 253;
+
+function emptyWallet(): NodeWalletInfo {
+  return { address: null, balanceMicronoid: null };
+}
 
 function isSafeInternalHost(host: string): boolean {
   if (host.length === 0 || host.length > MAX_HOST_LENGTH) {
@@ -77,7 +81,8 @@ async function callInternalRpc(
     throw new Error(`Node RPC ${method} returned HTTP ${response.status}`);
   }
 
-  const payload: unknown = await response.json();
+  const rawText = await response.text();
+  const payload = parseJsonLosslessU64(rawText);
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
     throw new Error(`Invalid JSON-RPC response for ${method}`);
   }
@@ -92,13 +97,15 @@ async function callInternalRpc(
 
 /**
  * Polls container state via Docker inspect, then queries the tenant node's internal
- * RPC (`paranoid_getChainInfo`, `paranoid_getPeerCount`, `paranoid_getNodeStatus`)
- * with no `Origin` or `Authorization` headers. Falls back gracefully to
- * `docker.execCliStatus` for any missing fields.
+ * RPC (`paranoid_getChainInfo`, `paranoid_getPeerCount`, `paranoid_getNodeStatus`,
+ * `paranoid_walletStatus`) with no `Origin` or `Authorization` headers. Uses lossless
+ * `u64` JSON parsing for `balance_micronoid` and falls back gracefully to
+ * `docker.execCliStatus` / `docker.execCliWallet` for any missing fields.
  */
 export async function pollNodeStatus(
   node: NodeRecord,
-  docker: Pick<DockerClient, 'inspectContainer' | 'execCliStatus'>,
+  docker: Pick<DockerClient, 'inspectContainer' | 'execCliStatus'> &
+    Partial<Pick<DockerClient, 'execCliWallet'>>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<NodeStatusResponse> {
   if (node.status === 'destroyed') {
@@ -108,6 +115,7 @@ export async function pollNodeStatus(
       peers: null,
       synced: false,
       expiresAt: node.expiresAt,
+      wallet: emptyWallet(),
     };
   }
 
@@ -118,6 +126,7 @@ export async function pollNodeStatus(
       peers: null,
       synced: false,
       expiresAt: node.expiresAt,
+      wallet: emptyWallet(),
     };
   }
 
@@ -131,6 +140,7 @@ export async function pollNodeStatus(
       peers: null,
       synced: false,
       expiresAt: node.expiresAt,
+      wallet: emptyWallet(),
     };
   }
 
@@ -146,21 +156,24 @@ export async function pollNodeStatus(
       peers: null,
       synced: false,
       expiresAt: node.expiresAt,
+      wallet: emptyWallet(),
     };
   }
 
   let blockHeight: number | null = null;
   let peers: number | null = null;
   let synced: boolean | null = null;
+  const wallet: NodeWalletInfo = emptyWallet();
 
   const internalHost = node.internalHost ?? inspect.internalIp;
   const rpcUrl = internalHost ? buildRpcUrl(internalHost, node.rpcPort) : null;
 
   if (rpcUrl) {
-    const [chainInfoRes, peerCountRes, nodeStatusRes] = await Promise.allSettled([
+    const [chainInfoRes, peerCountRes, nodeStatusRes, walletStatusRes] = await Promise.allSettled([
       callInternalRpc(rpcUrl, 'paranoid_getChainInfo', fetchImpl),
       callInternalRpc(rpcUrl, 'paranoid_getPeerCount', fetchImpl),
       callInternalRpc(rpcUrl, 'paranoid_getNodeStatus', fetchImpl),
+      callInternalRpc(rpcUrl, 'paranoid_walletStatus', fetchImpl),
     ]);
 
     if (chainInfoRes.status === 'fulfilled') {
@@ -190,6 +203,17 @@ export async function pollNodeStatus(
         }
       }
     }
+
+    if (walletStatusRes.status === 'fulfilled') {
+      const value = walletStatusRes.value;
+      if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+        const obj = value as Record<string, unknown>;
+        if (typeof obj.address === 'string' && obj.address.trim().length > 0) {
+          wallet.address = obj.address.trim();
+        }
+        wallet.balanceMicronoid = parseU64Field(obj.balance_micronoid ?? obj.balanceMicronoid);
+      }
+    }
   }
 
   if (blockHeight === null || peers === null || synced === null) {
@@ -209,11 +233,26 @@ export async function pollNodeStatus(
     }
   }
 
+  if ((wallet.address === null || wallet.balanceMicronoid === null) && docker.execCliWallet) {
+    try {
+      const cliWallet = await docker.execCliWallet(node.containerId);
+      if (wallet.address === null) {
+        wallet.address = cliWallet.address;
+      }
+      if (wallet.balanceMicronoid === null) {
+        wallet.balanceMicronoid = cliWallet.balanceMicronoid;
+      }
+    } catch {
+      // Gracefully keep whatever partial wallet data RPC provided (real nodes take ~25-50s to init wallet.key).
+    }
+  }
+
   return {
     status: 'running',
     blockHeight,
     peers,
     synced: synced ?? false,
     expiresAt: node.expiresAt,
+    wallet,
   };
 }

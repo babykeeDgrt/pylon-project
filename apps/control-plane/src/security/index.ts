@@ -15,3 +15,8 @@ export {
   hashToken,
   verifyToken,
 } from './tokens.js';
+export {
+  redactSecrets,
+  sanitizeLogLines,
+  stripAnsi,
+} from './redact.js';

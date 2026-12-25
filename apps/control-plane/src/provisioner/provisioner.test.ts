@@ -324,6 +324,65 @@ describe('DockerClient', () => {
     const res = await docker.execCliStatus('parano1d-abc');
     expect(res).toEqual({ blockHeight: null, peers: 3, synced: null });
   });
+
+  it('executes CLI wallet queries with lossless u64 parsing for balance_micronoid', async () => {
+    const { runner, calls } = createMockRunner((args) => {
+      if (args.includes('address')) {
+        return {
+          stdout: JSON.stringify({ address: 'o1testwalletaddress', key_index: 0, is_active: true }),
+          stderr: '',
+        };
+      }
+      if (args.includes('balance')) {
+        return {
+          stdout: '{"balance_micronoid":18446744073709551615,"balance_noid":18446744073709.55}',
+          stderr: '',
+        };
+      }
+      return { stdout: '', stderr: '' };
+    });
+    const docker = createDockerClient(runner);
+
+    const wallet = await docker.execCliWallet('parano1d-abc');
+    expect(wallet).toEqual({
+      address: 'o1testwalletaddress',
+      balanceMicronoid: '18446744073709551615',
+    });
+    expect(calls[0]?.args).toEqual(['exec', 'parano1d-abc', 'parano1d-cli', '--json', 'address']);
+    expect(calls[1]?.args).toEqual(['exec', 'parano1d-abc', 'parano1d-cli', '--json', 'balance']);
+  });
+
+  it('returns null wallet fields when CLI wallet commands fail', async () => {
+    const { runner } = createMockRunner(() => {
+      throw new Error('connection refused');
+    });
+    const docker = createDockerClient(runner);
+
+    expect(await docker.execCliWallet('parano1d-abc')).toEqual({
+      address: null,
+      balanceMicronoid: null,
+    });
+  });
+
+  it('reads container logs with clamped tail and combines stdout + stderr', async () => {
+    const { runner, calls } = createMockRunner((args) => {
+      if (args[0] === 'logs') {
+        return { stdout: 'line-out-1\nline-out-2\n', stderr: 'line-err-1\n' };
+      }
+      return { stdout: '', stderr: '' };
+    });
+    const docker = createDockerClient(runner);
+
+    expect(await docker.getContainerLogs('parano1d-abc', 999)).toBe(
+      'line-out-1\nline-out-2\nline-err-1',
+    );
+    expect(calls[0]?.args).toEqual(['logs', '--tail', '200', 'parano1d-abc']);
+
+    await docker.getContainerLogs('parano1d-abc', 0);
+    expect(calls[1]?.args).toEqual(['logs', '--tail', '1', 'parano1d-abc']);
+
+    await expect(docker.getContainerLogs('../bad', 10)).rejects.toThrow(/Invalid Docker container/);
+  });
 });
 
 describe('pollNodeStatus', () => {
@@ -355,12 +414,18 @@ describe('pollNodeStatus', () => {
       if (body.method === 'paranoid_getNodeStatus') {
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { synced: true } }));
       }
+      if (body.method === 'paranoid_walletStatus') {
+        return new Response(
+          '{"jsonrpc":"2.0","id":1,"result":{"exists":true,"address":"o1abcwallet","balance_micronoid":18446744073709551615}}',
+        );
+      }
       return new Response('', { status: 404 });
     });
 
     const docker = {
       inspectContainer: vi.fn(async () => ({ running: true, status: 'running', internalIp: '172.18.0.5' })),
       execCliStatus: vi.fn(async () => ({ blockHeight: null, peers: null, synced: null })),
+      execCliWallet: vi.fn(async () => ({ address: null, balanceMicronoid: null })),
     };
 
     const result = await pollNodeStatus(baseNode, docker, fetchMock);
@@ -370,16 +435,21 @@ describe('pollNodeStatus', () => {
       peers: 4,
       synced: true,
       expiresAt: baseNode.expiresAt,
+      wallet: {
+        address: 'o1abcwallet',
+        balanceMicronoid: '18446744073709551615',
+      },
     });
     expect(docker.execCliStatus).not.toHaveBeenCalled();
-    expect(seenRedirects).toEqual(['manual', 'manual', 'manual']);
+    expect(docker.execCliWallet).not.toHaveBeenCalled();
+    expect(seenRedirects).toEqual(['manual', 'manual', 'manual', 'manual']);
     for (const headers of seenHeaders) {
       expect(headers.get('origin')).toBeNull();
       expect(headers.get('authorization')).toBeNull();
     }
   });
 
-  it('falls back to execCliStatus when RPC fails or omits fields', async () => {
+  it('falls back to execCliStatus and execCliWallet when RPC fails or omits fields', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
       const body = JSON.parse(String(init?.body)) as { method: string };
       if (body.method === 'paranoid_getChainInfo') {
@@ -394,6 +464,7 @@ describe('pollNodeStatus', () => {
     const docker = {
       inspectContainer: vi.fn(async () => ({ running: true, status: 'running', internalIp: '172.18.0.5' })),
       execCliStatus: vi.fn(async () => ({ blockHeight: 888, peers: 6, synced: true })),
+      execCliWallet: vi.fn(async () => ({ address: 'o1fallback', balanceMicronoid: '250000000' })),
     };
 
     const result = await pollNodeStatus(baseNode, docker, fetchMock);
@@ -403,8 +474,13 @@ describe('pollNodeStatus', () => {
       peers: 6, // filled from CLI
       synced: true, // filled from CLI
       expiresAt: baseNode.expiresAt,
+      wallet: {
+        address: 'o1fallback',
+        balanceMicronoid: '250000000',
+      },
     });
     expect(docker.execCliStatus).toHaveBeenCalledWith('cid-1');
+    expect(docker.execCliWallet).toHaveBeenCalledWith('cid-1');
   });
 
   it('reports error when container is not running', async () => {
@@ -421,6 +497,10 @@ describe('pollNodeStatus', () => {
       peers: null,
       synced: false,
       expiresAt: baseNode.expiresAt,
+      wallet: {
+        address: null,
+        balanceMicronoid: null,
+      },
     });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(docker.execCliStatus).not.toHaveBeenCalled();
@@ -684,5 +764,40 @@ describe('NodeProvisionerService', () => {
     });
 
     expect(() => service.openBackupStream('prov-1')).toThrow(NodeNotReadyError);
+  });
+
+  it('rotates tokens and fetches sanitized logs with exact truncation detection', async () => {
+    const { runner } = createMockRunner((args) => {
+      if (args[0] === 'run') return { stdout: 'cid-ops\n', stderr: '' };
+      if (args[0] === 'inspect') return { stdout: makeInspectJson({ ip: '172.18.0.20' }), stderr: '' };
+      if (args[0] === 'logs') {
+        return {
+          stdout: '\x1b[32mline1\x1b[0m\nline2\nAuthorization: Bearer secret-value\n',
+          stderr: 'line4\n',
+        };
+      }
+      return { stdout: '', stderr: '' };
+    });
+
+    const service = createNodeProvisionerService({
+      config: baseConfig,
+      repo,
+      docker: createDockerClient(runner),
+      generateId: () => 'ops-1',
+    });
+
+    const created = await service.createNode(2);
+    const rotated = service.rotateToken('ops-1');
+    expect(rotated.token).not.toBe(created.token);
+    expect(verifyToken(created.token, repo.findById('ops-1')?.tokenHash)).toBe(false);
+    expect(verifyToken(rotated.token, repo.findById('ops-1')?.tokenHash)).toBe(true);
+
+    const logs = await service.getLogs('ops-1', 3, [rotated.token]);
+    expect(logs.tail).toBe(3);
+    expect(logs.truncated).toBe(true);
+    expect(logs.lines).toEqual(['line2', 'Authorization: Bearer [REDACTED]', 'line4']);
+
+    expect(() => service.rotateToken('missing')).toThrow(NodeNotFoundError);
+    await expect(service.getLogs('missing', 10)).rejects.toThrow(NodeNotFoundError);
   });
 });

@@ -106,11 +106,12 @@
 		<div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
 			<div class="space-y-1.5">
 				<h1 id="launch-heading" tabindex="-1" class="text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl">
-					Launch a Parano1d Dev Node
+					Launch a 01 Parano1d Node
 				</h1>
 				<p class="max-w-xl text-sm leading-relaxed text-zinc-400">
-					Spins up an isolated, single-tenant node with an authenticated CORS-enabled JSON-RPC
-					gateway for browser IDEs like Clause.
+					Spins up an ephemeral, single-tenant <code class="font-mono text-zinc-300">parano1d v2.1.0</code>
+					node with a bearer-authenticated CORS JSON-RPC gateway, built-in wallet inspection,
+					playground, and container logs.
 				</p>
 			</div>
 
@@ -387,9 +388,13 @@
 	<!-- Brief engineering summary -->
 	<section class="grid gap-3 sm:grid-cols-3" aria-label="Node constraints">
 		<div class="rounded-lg border border-zinc-800/90 bg-zinc-900/50 p-4">
-			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">Allowlisted RPC</h2>
+			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+				Denylisted RPC Gateway
+			</h2>
 			<p class="mt-1 text-xs leading-relaxed text-zinc-400">
-				Exposes 6 read-only and 4 contract-owner methods only. Raw spend methods are blocked.
+				Allows all <code class="font-mono text-zinc-300">parano1d v2.1.0</code> methods (and
+				batches up to 20). Blocks <code class="font-mono text-zinc-300">stop</code> and mining
+				methods.
 			</p>
 		</div>
 		<div class="rounded-lg border border-zinc-800/90 bg-zinc-900/50 p-4">

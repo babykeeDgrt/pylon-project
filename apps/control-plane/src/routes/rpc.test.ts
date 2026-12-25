@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import {
-  ALLOWED_RPC_METHODS_LIST,
+  BLOCKED_RPC_METHODS_LIST,
   JSON_RPC_ERROR_CODES,
+  MAX_RPC_BATCH_SIZE,
   MAX_RPC_BODY_BYTES,
   type NodeRecord,
 } from '@noid-cloud/shared';
@@ -409,59 +410,119 @@ describe('createRpcRoute', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it('rejects invalid JSON, batch arrays, and non-object payloads with 400', async () => {
+  it('rejects invalid JSON, non-object payloads, empty batches, oversized batches, and malformed batch elements with 400', async () => {
     const { node, token } = makeNode();
     const fetchImpl = makeOkFetch();
     const app = createRpcRoute(makeDeps([node], { fetchImpl }));
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
 
-    const payloads = [
+    const nonBatchPayloads = [
       '{not-json',
-      '[{"jsonrpc":"2.0","method":"paranoid_getContractProtocol","params":[],"id":1}]',
       'null',
       '"hello"',
       '42',
       '{"method":"paranoid_getContractProtocol","params":[],"id":1}',
     ];
 
-    for (const payload of payloads) {
+    for (const payload of nonBatchPayloads) {
       const res = await app.request(`/rpc/${node.id}`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
+        headers,
         body: payload,
       });
       expect(res.status).toBe(400);
-      const json = (await res.json()) as { error: { code: number; data?: { code?: string } } };
-      if (payload.startsWith('[')) {
-        expect(json.error.data?.code).toBe('batch_not_allowed');
-      }
     }
+
+    const emptyBatch = await app.request(`/rpc/${node.id}`, {
+      method: 'POST',
+      headers,
+      body: '[]',
+    });
+    expect(emptyBatch.status).toBe(400);
+    expect(((await emptyBatch.json()) as { error: { data?: { code?: string } } }).error.data?.code).toBe(
+      'empty_batch',
+    );
+
+    const oversized = Array.from({ length: MAX_RPC_BATCH_SIZE + 1 }, (_, i) => ({
+      jsonrpc: '2.0',
+      method: 'paranoid_getChainInfo',
+      params: [],
+      id: i,
+    }));
+    const oversizedBatch = await app.request(`/rpc/${node.id}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(oversized),
+    });
+    expect(oversizedBatch.status).toBe(400);
+    expect(
+      ((await oversizedBatch.json()) as { error: { data?: { code?: string } } }).error.data?.code,
+    ).toBe('batch_too_large');
+
+    const malformedElement = await app.request(`/rpc/${node.id}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify([
+        { jsonrpc: '2.0', method: 'paranoid_getChainInfo', params: [], id: 1 },
+        { jsonrpc: '1.0', method: 'paranoid_getBalance', params: [], id: 2 },
+      ]),
+    });
+    expect(malformedElement.status).toBe(400);
+    expect(
+      ((await malformedElement.json()) as { error: { data?: { code?: string } } }).error.data?.code,
+    ).toBe('invalid_request');
+
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it('blocks disallowed RPC methods with 403 and allows all 10 allowlisted methods', async () => {
+  it('blocks all 6 denylisted RPC methods with 403 and allows parano1d v2.1.0 wallet/chain/contract methods', async () => {
     const { node, token } = makeNode();
     const fetchImpl = makeOkFetch();
     const app = createRpcRoute(makeDeps([node], { fetchImpl }));
+    const blockedMethods = [
+      'stop',
+      'paranoid_stop',
+      'getBlockTemplate',
+      'submitBlock',
+      'paranoid_getBlockTemplate',
+      'paranoid_submitBlock',
+    ];
+    expect(new Set(BLOCKED_RPC_METHODS_LIST)).toEqual(new Set(blockedMethods));
 
-    for (const method of ['paranoid_getBalance', 'paranoid_getChainInfo', 'paranoid_walletSend']) {
+    for (const method of blockedMethods) {
       const res = await app.request(`/rpc/${node.id}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ jsonrpc: '2.0', method, params: [], id: 1 }),
+        body: JSON.stringify({ jsonrpc: '2.0', method, params: [], id: `blk-${method}` }),
       });
       expect(res.status).toBe(403);
-      const json = (await res.json()) as { error: { code: number } };
+      const json = (await res.json()) as {
+        id: string;
+        error: { code: number; message: string };
+      };
       expect(json.error.code).toBe(JSON_RPC_ERROR_CODES.FORBIDDEN_METHOD);
+      expect(json.error.message).toBe('RPC method is blocked');
+      expect(json.id).toBe(`blk-${method}`);
     }
     expect(fetchImpl).not.toHaveBeenCalled();
 
-    for (const method of ALLOWED_RPC_METHODS_LIST) {
+    const allowedMethods = [
+      'paranoid_getChainInfo',
+      'paranoid_getBalance',
+      'paranoid_walletStatus',
+      'paranoid_walletGetBalance',
+      'paranoid_prepareNativeIntent',
+      'paranoid_submitTxIntent',
+      'paranoid_getContractProtocol',
+    ];
+
+    for (const method of allowedMethods) {
       const res = await app.request(`/rpc/${node.id}`, {
         method: 'POST',
         headers: {
@@ -472,7 +533,254 @@ describe('createRpcRoute', () => {
       });
       expect(res.status).toBe(200);
     }
-    expect(fetchImpl).toHaveBeenCalledTimes(ALLOWED_RPC_METHODS_LIST.length);
+    expect(fetchImpl).toHaveBeenCalledTimes(allowedMethods.length);
+  });
+
+  it('forwards valid JSON-RPC batch arrays verbatim (lossless u64) and rejects mixed batches containing blocked methods', async () => {
+    const { node, token } = makeNode();
+    const rawBatchRequest =
+      '[\n  {"jsonrpc":"2.0","method":"paranoid_getChainInfo","params":[],"id":1},\n  {"jsonrpc":"2.0","method":"paranoid_prepareNativeIntent","params":["o1dest",18446744073709551615],"id":2}\n]';
+    const rawBatchResponse =
+      '[{"jsonrpc":"2.0","result":{"height":42},"id":1},{"jsonrpc":"2.0","result":{"amount_micronoid":18446744073709551615},"id":2}]';
+
+    let capturedBody: RequestInit['body'];
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      capturedBody = init?.body;
+      return new Response(rawBatchResponse, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const app = createRpcRoute(makeDeps([node], { fetchImpl }));
+    const headers = {
+      Origin: 'https://clause.example.com',
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    const okRes = await app.request(`/rpc/${node.id}`, {
+      method: 'POST',
+      headers,
+      body: rawBatchRequest,
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.text()).toBe(rawBatchResponse);
+    expect(capturedBody).toBe(rawBatchRequest);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    for (const blockedMethod of ['paranoid_stop', 'paranoid_getBlockTemplate', 'submitBlock']) {
+      const mixedRes = await app.request(`/rpc/${node.id}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify([
+          { jsonrpc: '2.0', method: 'paranoid_getChainInfo', params: [], id: 1 },
+          { jsonrpc: '2.0', method: blockedMethod, params: [], id: 2 },
+        ]),
+      });
+      expect(mixedRes.status).toBe(403);
+      const json = (await mixedRes.json()) as {
+        id: null;
+        error: { code: number; message: string; data?: { method?: string } };
+      };
+      expect(json.id).toBeNull();
+      expect(json.error.code).toBe(JSON_RPC_ERROR_CODES.FORBIDDEN_METHOD);
+      expect(json.error.message).toBe('Batch contains a blocked RPC method');
+      expect(json.error.data?.method).toBe(blockedMethod);
+    }
+
+    // Upstream was never hit for any of the mixed batches.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('records per-node RPC metrics for authenticated valid-node requests and ignores metric errors', async () => {
+    const { node, token } = makeNode();
+    const wrongToken = generateBearerToken();
+    const recordRpcMetric = vi.fn<(nodeId: string, isError: boolean) => void>();
+    const map = new Map([[node.id, node]]);
+
+    const makeApp = (fetchImpl: typeof fetch, extra: Partial<RpcRouteDeps> = {}) =>
+      createRpcRoute(
+        makeDeps([node], {
+          fetchImpl,
+          repo: {
+            findById: (id: string) => map.get(id) ?? null,
+            recordRpcMetric,
+          },
+          ...extra,
+        }),
+      );
+
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    const validBody = '{"jsonrpc":"2.0","method":"paranoid_getChainInfo","params":[],"id":1}';
+
+    // Unauthenticated / disallowed origin / unknown node must NOT record metrics.
+    const appOk = makeApp(makeOkFetch());
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: { ...authHeaders, Origin: 'https://evil.example.com' },
+          body: validBody,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: validBody,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${wrongToken}`, 'Content-Type': 'application/json' },
+          body: validBody,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await appOk.request('/rpc/missing-node', {
+          method: 'POST',
+          headers: authHeaders,
+          body: validBody,
+        })
+      ).status,
+    ).toBe(404);
+    expect(recordRpcMetric).not.toHaveBeenCalled();
+
+    // 200 single -> (node.id, false)
+    expect((await appOk.request(`/rpc/${node.id}`, { method: 'POST', headers: authHeaders, body: validBody })).status).toBe(200);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, false);
+
+    // 200 batch -> single metric entry (node.id, false)
+    const callsBeforeBatch = recordRpcMetric.mock.calls.length;
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify([
+            { jsonrpc: '2.0', method: 'paranoid_getChainInfo', params: [], id: 1 },
+            { jsonrpc: '2.0', method: 'paranoid_walletStatus', params: [], id: 2 },
+          ]),
+        })
+      ).status,
+    ).toBe(200);
+    expect(recordRpcMetric).toHaveBeenCalledTimes(callsBeforeBatch + 1);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, false);
+
+    // 403 blocked method -> (node.id, true)
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: '{"jsonrpc":"2.0","method":"paranoid_stop","params":[],"id":1}',
+        })
+      ).status,
+    ).toBe(403);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // 400 invalid JSON -> (node.id, true)
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: '{broken',
+        })
+      ).status,
+    ).toBe(400);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // 403 blocked batch -> (node.id, true)
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify([
+            { jsonrpc: '2.0', method: 'paranoid_getChainInfo', params: [], id: 1 },
+            { jsonrpc: '2.0', method: 'submitBlock', params: [], id: 2 },
+          ]),
+        })
+      ).status,
+    ).toBe(403);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // 413 oversized request -> (node.id, true)
+    expect(
+      (
+        await appOk.request(`/rpc/${node.id}`, {
+          method: 'POST',
+          headers: { ...authHeaders, 'Content-Length': String(MAX_RPC_BODY_BYTES + 1) },
+          body: '{}',
+        })
+      ).status,
+    ).toBe(413);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // 429 per-node rate limit -> (node.id, true)
+    const limitedApp = makeApp(makeOkFetch(), {
+      nodeLimiter: createRateLimiter({ limit: 1, windowMs: 60_000, now: () => BASE_TIME_MS }),
+    });
+    expect(
+      (await limitedApp.request(`/rpc/${node.id}`, { method: 'POST', headers: authHeaders, body: validBody }))
+        .status,
+    ).toBe(200);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, false);
+    expect(
+      (await limitedApp.request(`/rpc/${node.id}`, { method: 'POST', headers: authHeaders, body: validBody }))
+        .status,
+    ).toBe(429);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // 502 fetch failure -> (node.id, true)
+    const app502 = makeApp(
+      vi.fn<typeof fetch>(async () => {
+        throw new TypeError('connection refused');
+      }),
+    );
+    expect((await app502.request(`/rpc/${node.id}`, { method: 'POST', headers: authHeaders, body: validBody })).status).toBe(502);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // 504 timeout -> (node.id, true)
+    const app504 = makeApp(
+      vi.fn<typeof fetch>(async () => {
+        throw new DOMException('timed out', 'TimeoutError');
+      }),
+    );
+    expect((await app504.request(`/rpc/${node.id}`, { method: 'POST', headers: authHeaders, body: validBody })).status).toBe(504);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // Upstream HTTP 500 -> (node.id, true)
+    const appUpstream500 = makeApp(makeOkFetch('{"error":"boom"}', 500));
+    expect(
+      (await appUpstream500.request(`/rpc/${node.id}`, { method: 'POST', headers: authHeaders, body: validBody }))
+        .status,
+    ).toBe(500);
+    expect(recordRpcMetric).toHaveBeenLastCalledWith(node.id, true);
+
+    // Throwing recordRpcMetric must not break RPC forwarding
+    recordRpcMetric.mockImplementationOnce(() => {
+      throw new Error('metrics db down');
+    });
+    const resilientRes = await appOk.request(`/rpc/${node.id}`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: validBody,
+    });
+    expect(resilientRes.status).toBe(200);
+    expect(await resilientRes.text()).toBe('{"jsonrpc":"2.0","result":{"ok":true},"id":1}');
   });
 
   it('forwards verbatim raw JSON preserving u64 > 2^53-1 and strips Origin & Authorization', async () => {

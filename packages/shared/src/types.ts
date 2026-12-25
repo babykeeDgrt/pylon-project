@@ -31,12 +31,35 @@ export interface CreateNodeResponse {
   expiresAt: string;
 }
 
+export interface NodeWalletInfo {
+  address: string | null;
+  balanceMicronoid: string | null;
+}
+
+export interface NodeMetrics {
+  totalRequests: number;
+  errorCount: number;
+  lastRequestAt: string | null;
+}
+
 export interface NodeStatusResponse {
   status: NodeStatus;
   blockHeight: number | null;
   peers: number | null;
   synced: boolean;
   expiresAt: string;
+  wallet?: NodeWalletInfo;
+  metrics?: NodeMetrics;
+}
+
+export interface RotateTokenResponse {
+  token: string;
+}
+
+export interface NodeLogsResponse {
+  lines: string[];
+  tail: number;
+  truncated: boolean;
 }
 
 export type HealthCheckStatus = 'ok' | 'degraded';

@@ -1,32 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ALLOWED_RPC_METHODS,
-  ALLOWED_RPC_METHODS_LIST,
   API_CREATE_NODE_RATE_LIMIT_PER_HOUR,
   API_NODES_RATE_LIMIT_PER_MIN,
-  CONTRACT_OWNER_RPC_METHODS,
+  BLOCKED_MINING_RPC_METHODS,
+  BLOCKED_PROCESS_RPC_METHODS,
+  BLOCKED_RPC_METHODS,
+  BLOCKED_RPC_METHODS_LIST,
   DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_DOCKER_NETWORK,
   DEFAULT_NODE_TTL_HOURS,
   JSON_RPC_ERROR_CODES,
   MAX_CONCURRENT_NODES,
   MAX_NODE_TTL_HOURS,
+  MAX_RPC_BATCH_SIZE,
   MAX_RPC_BODY_BYTES,
   MAX_U64,
+  MICRONOID_PER_NOID,
   MIN_NODE_TTL_HOURS,
+  NODE_CUSTODY_NOTICE,
   NODE_STATUSES,
+  NOID_DECIMALS,
   PARANO1D_LOOPBACK_RPC_PORT,
-  READ_ONLY_RPC_METHODS,
   RPC_GATEWAY_PORT,
   RPC_RATE_LIMIT_PER_MIN,
   RPC_UPSTREAM_TIMEOUT_MS,
   createRpcErrorResponse,
-  isAllowedRpcMethod,
-  isContractOwnerRpcMethod,
+  isBlockedRpcMethod,
   isNodeStatus,
   isPlainObject,
-  isReadOnlyRpcMethod,
   isValidU64String,
+  parseJsonRpcPayload,
   parseJsonRpcRequest,
   parseU64,
   toSafeU64String,
@@ -36,6 +39,9 @@ import {
 describe('constants', () => {
   it('exports expected numeric and string limits', () => {
     expect(MAX_RPC_BODY_BYTES).toBe(2_237_632);
+    expect(MAX_RPC_BATCH_SIZE).toBe(20);
+    expect(NOID_DECIMALS).toBe(6);
+    expect(MICRONOID_PER_NOID).toBe(1_000_000n);
     expect(DEFAULT_NODE_TTL_HOURS).toBe(24);
     expect(MIN_NODE_TTL_HOURS).toBe(1);
     expect(MAX_NODE_TTL_HOURS).toBe(72);
@@ -49,48 +55,44 @@ describe('constants', () => {
     expect(API_NODES_RATE_LIMIT_PER_MIN).toBe(30);
     expect(API_CREATE_NODE_RATE_LIMIT_PER_HOUR).toBe(5);
     expect(NODE_STATUSES).toEqual(['provisioning', 'running', 'error', 'destroyed']);
+    expect(NODE_CUSTODY_NOTICE).toContain('01');
+    expect(NODE_CUSTODY_NOTICE.toLowerCase()).toContain('mainnet');
   });
 
-  it('exports the exact 10 allowed RPC methods (6 read-only, 4 contract-owner)', () => {
-    expect(READ_ONLY_RPC_METHODS).toEqual([
-      'paranoid_getContractProtocol',
-      'paranoid_createObject',
-      'paranoid_getObjectStatus',
-      'paranoid_getObjectInstances',
-      'paranoid_verifyReceipt',
-      'paranoid_verifyObjectReceipt',
+  it('exports the exact 6 blocked RPC methods (2 process, 4 mining)', () => {
+    expect(BLOCKED_PROCESS_RPC_METHODS).toEqual(['stop', 'paranoid_stop']);
+    expect(BLOCKED_MINING_RPC_METHODS).toEqual([
+      'getBlockTemplate',
+      'submitBlock',
+      'paranoid_getBlockTemplate',
+      'paranoid_submitBlock',
     ]);
-    expect(CONTRACT_OWNER_RPC_METHODS).toEqual([
-      'paranoid_walletWatchObject',
-      'paranoid_walletFundObject',
-      'paranoid_previewObjectCall',
-      'paranoid_walletCallObject',
-    ]);
-    expect(ALLOWED_RPC_METHODS_LIST).toHaveLength(10);
-    expect(ALLOWED_RPC_METHODS.size).toBe(10);
-    for (const method of ALLOWED_RPC_METHODS_LIST) {
-      expect(isAllowedRpcMethod(method)).toBe(true);
+    expect(BLOCKED_RPC_METHODS_LIST).toHaveLength(6);
+    expect(BLOCKED_RPC_METHODS.size).toBe(6);
+    for (const method of BLOCKED_RPC_METHODS_LIST) {
+      expect(isBlockedRpcMethod(method)).toBe(true);
     }
-    expect(isReadOnlyRpcMethod('paranoid_getContractProtocol')).toBe(true);
-    expect(isReadOnlyRpcMethod('paranoid_walletCallObject')).toBe(false);
-    expect(isContractOwnerRpcMethod('paranoid_walletCallObject')).toBe(true);
-    expect(isContractOwnerRpcMethod('paranoid_getContractProtocol')).toBe(false);
   });
 
-  it('rejects disallowed wallet and unknown RPC methods', () => {
-    const blocked = [
+  it('does not block standard, wallet, contract, or non-string method values', () => {
+    const nonBlocked = [
+      'paranoid_getContractProtocol',
+      'paranoid_getChainInfo',
+      'paranoid_walletGetBalance',
+      'paranoid_walletStatus',
+      'paranoid_walletActiveAddress',
+      'paranoid_prepareNativeIntent',
+      'paranoid_submitTxIntent',
       'paranoid_walletSend',
-      'paranoid_sendRawTransaction',
-      'paranoid_walletExportSeed',
-      'paranoid_walletUnlock',
+      'paranoid_walletCallObject',
       'eth_sendTransaction',
       '',
       null,
       undefined,
       123,
     ];
-    for (const method of blocked) {
-      expect(isAllowedRpcMethod(method)).toBe(false);
+    for (const method of nonBlocked) {
+      expect(isBlockedRpcMethod(method)).toBe(false);
     }
   });
 });
@@ -218,6 +220,111 @@ describe('parseJsonRpcRequest', () => {
       if (!res.ok) {
         expect(res.code).toBe('invalid_request');
       }
+    }
+  });
+});
+
+describe('parseJsonRpcPayload', () => {
+  it('accepts a valid single JSON-RPC 2.0 request', () => {
+    expect(
+      parseJsonRpcPayload({
+        jsonrpc: '2.0',
+        method: 'paranoid_getChainInfo',
+        params: [],
+        id: 1,
+      }),
+    ).toEqual({
+      ok: true,
+      kind: 'single',
+      request: {
+        jsonrpc: '2.0',
+        method: 'paranoid_getChainInfo',
+        params: [],
+        id: 1,
+      },
+    });
+  });
+
+  it('accepts valid batch arrays from length 1 up to MAX_RPC_BATCH_SIZE (20)', () => {
+    const singleItemBatch = [{ jsonrpc: '2.0', method: 'paranoid_getChainInfo', params: [], id: 1 }];
+    expect(parseJsonRpcPayload(singleItemBatch)).toEqual({
+      ok: true,
+      kind: 'batch',
+      requests: singleItemBatch,
+    });
+
+    const maxBatch = Array.from({ length: MAX_RPC_BATCH_SIZE }, (_, idx) => ({
+      jsonrpc: '2.0',
+      method: 'paranoid_getChainInfo',
+      params: [],
+      id: idx + 1,
+    }));
+    const res = parseJsonRpcPayload(maxBatch);
+    expect(res.ok).toBe(true);
+    if (res.ok && res.kind === 'batch') {
+      expect(res.requests).toHaveLength(20);
+    }
+  });
+
+  it('rejects empty batch arrays', () => {
+    const res = parseJsonRpcPayload([]);
+    expect(res).toEqual({
+      ok: false,
+      code: 'empty_batch',
+      error: 'JSON-RPC batch array must not be empty',
+    });
+  });
+
+  it('rejects batch arrays exceeding MAX_RPC_BATCH_SIZE or custom maxBatchSize', () => {
+    const oversized = Array.from({ length: MAX_RPC_BATCH_SIZE + 1 }, (_, idx) => ({
+      jsonrpc: '2.0',
+      method: 'paranoid_getChainInfo',
+      id: idx,
+    }));
+    const res = parseJsonRpcPayload(oversized);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe('batch_too_large');
+    }
+
+    const customRes = parseJsonRpcPayload(
+      [
+        { jsonrpc: '2.0', method: 'paranoid_getChainInfo', id: 1 },
+        { jsonrpc: '2.0', method: 'paranoid_walletStatus', id: 2 },
+      ],
+      1,
+    );
+    expect(customRes.ok).toBe(false);
+    if (!customRes.ok) {
+      expect(customRes.code).toBe('batch_too_large');
+    }
+  });
+
+  it('rejects batch arrays containing a malformed element or nested array', () => {
+    const resMalformed = parseJsonRpcPayload([
+      { jsonrpc: '2.0', method: 'paranoid_getChainInfo', id: 1 },
+      { jsonrpc: '2.0', method: '', id: 2 },
+    ]);
+    expect(resMalformed.ok).toBe(false);
+    if (!resMalformed.ok) {
+      expect(resMalformed.code).toBe('invalid_request');
+      expect(resMalformed.error).toContain('index 1');
+    }
+
+    const resNested = parseJsonRpcPayload([
+      [{ jsonrpc: '2.0', method: 'paranoid_getChainInfo', id: 1 }],
+    ]);
+    expect(resNested.ok).toBe(false);
+    if (!resNested.ok) {
+      expect(resNested.code).toBe('invalid_request');
+    }
+  });
+
+  it('rejects malformed single payloads', () => {
+    const res = parseJsonRpcPayload({ jsonrpc: '1.0', method: 'paranoid_getChainInfo', id: 1 });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe('invalid_request');
     }
   });
 });

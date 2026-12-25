@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   RPC_GATEWAY_PORT,
   isNodeStatus,
+  type NodeMetrics,
   type NodeRecord,
   type NodeStatus,
 } from '@noid-cloud/shared';
@@ -230,6 +231,61 @@ export class NodesRepository {
       .prepare(`UPDATE nodes SET status = 'destroyed' WHERE id = ?`)
       .run(id);
     return Number(result.changes) > 0;
+  }
+
+  /**
+   * Replaces the stored Bearer token hash for a non-destroyed node.
+   * Returns `false` if the node does not exist or has already been destroyed.
+   */
+  updateTokenHash(id: string, tokenHash: string): boolean {
+    const result = this.db
+      .prepare(`UPDATE nodes SET token_hash = ? WHERE id = ? AND status != 'destroyed'`)
+      .run(tokenHash, id);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Atomically increments per-node RPC request/error counters and updates `last_request_at`.
+   */
+  recordRpcMetric(
+    nodeId: string,
+    isError: boolean,
+    timestampIso: string = new Date().toISOString(),
+  ): void {
+    const errorInc = isError ? 1 : 0;
+    this.db
+      .prepare(
+        `INSERT INTO node_metrics (node_id, total_requests, error_count, last_request_at)
+         VALUES (?, 1, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           total_requests = total_requests + 1,
+           error_count = error_count + excluded.error_count,
+           last_request_at = excluded.last_request_at`,
+      )
+      .run(nodeId, errorInc, timestampIso);
+  }
+
+  /**
+   * Returns aggregated RPC metrics for a node, defaulting to zeroes when no row exists.
+   */
+  getRpcMetrics(nodeId: string): NodeMetrics {
+    const row = this.db
+      .prepare(
+        `SELECT total_requests, error_count, last_request_at
+         FROM node_metrics
+         WHERE node_id = ?`,
+      )
+      .get(nodeId) as
+      | { total_requests: number; error_count: number; last_request_at: string | null }
+      | undefined;
+    if (!row) {
+      return { totalRequests: 0, errorCount: 0, lastRequestAt: null };
+    }
+    return {
+      totalRequests: Number(row.total_requests),
+      errorCount: Number(row.error_count),
+      lastRequestAt: row.last_request_at,
+    };
   }
 
   ping(): boolean {

@@ -39,6 +39,16 @@
 		notice = message ?? null;
 		if (message) announce(message);
 	}
+
+	function handleTokenRotated(newToken: string) {
+		if (!activeNode) return;
+		const updated: ActiveNodeSession = {
+			...activeNode,
+			token: newToken
+		};
+		saveActiveNodeSession(updated);
+		activeNode = updated;
+	}
 </script>
 
 <!-- Centralized polite screen-reader announcer -->
@@ -67,6 +77,7 @@
 	<ActiveNodeView
 		session={activeNode}
 		onReturnToLaunch={handleReturnToLaunch}
+		onTokenRotated={handleTokenRotated}
 		onAnnounce={announce}
 	/>
 {:else}

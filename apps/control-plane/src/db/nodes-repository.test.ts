@@ -196,4 +196,60 @@ describe('NodesRepository', () => {
       db.close();
     }
   });
+
+  it('updates token hash only for non-destroyed nodes', () => {
+    const repo = makeRepo();
+    const initialHash = 'a'.repeat(64);
+    const rotatedHash = 'b'.repeat(64);
+    const postDestroyHash = 'c'.repeat(64);
+
+    repo.create({
+      id: 'rot-1',
+      volumeName: 'v-rot-1',
+      tokenHash: initialHash,
+      status: 'running',
+      expiresAt: '2026-12-26T08:00:00.000Z',
+    });
+
+    expect(repo.updateTokenHash('rot-1', rotatedHash)).toBe(true);
+    expect(repo.findById('rot-1')?.tokenHash).toBe(rotatedHash);
+
+    expect(repo.updateTokenHash('missing', rotatedHash)).toBe(false);
+
+    repo.markDestroyed('rot-1');
+    expect(repo.updateTokenHash('rot-1', postDestroyHash)).toBe(false);
+    expect(repo.findById('rot-1')?.tokenHash).toBe(rotatedHash);
+  });
+
+  it('records and retrieves per-node RPC metrics with idempotent upsert and zero defaults', () => {
+    const repo = makeRepo();
+
+    expect(repo.getRpcMetrics('no-such-node')).toEqual({
+      totalRequests: 0,
+      errorCount: 0,
+      lastRequestAt: null,
+    });
+
+    repo.recordRpcMetric('node-m', false, '2026-12-25T10:00:00.000Z');
+    expect(repo.getRpcMetrics('node-m')).toEqual({
+      totalRequests: 1,
+      errorCount: 0,
+      lastRequestAt: '2026-12-25T10:00:00.000Z',
+    });
+
+    repo.recordRpcMetric('node-m', true, '2026-12-25T10:01:00.000Z');
+    repo.recordRpcMetric('node-m', false, '2026-12-25T10:02:00.000Z');
+    expect(repo.getRpcMetrics('node-m')).toEqual({
+      totalRequests: 3,
+      errorCount: 1,
+      lastRequestAt: '2026-12-25T10:02:00.000Z',
+    });
+
+    // Separate node stays isolated.
+    expect(repo.getRpcMetrics('node-other')).toEqual({
+      totalRequests: 0,
+      errorCount: 0,
+      lastRequestAt: null,
+    });
+  });
 });

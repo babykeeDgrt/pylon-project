@@ -36,7 +36,7 @@ export interface NodesRouteDeps {
     NodeProvisionerService,
     'createNode' | 'getStatus' | 'openBackupStream' | 'destroyNode'
   > &
-    Partial<Pick<NodeProvisionerService, 'hasBackupState'>>;
+    Partial<Pick<NodeProvisionerService, 'hasBackupState' | 'rotateToken' | 'getLogs'>>;
   now?: () => number;
   nodesRateLimiter?: RateLimiter;
   createNodeRateLimiter?: RateLimiter;
@@ -55,7 +55,7 @@ function sanitizeFilenameSegment(value: string): string {
 }
 
 type NodeAuthResult =
-  | { ok: true; node: NodeRecord }
+  | { ok: true; node: NodeRecord; token: string }
   | { ok: false; status: 401 | 404; error: string };
 
 /**
@@ -132,7 +132,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono {
     if (!verifyToken(token, node.tokenHash)) {
       return { ok: false, status: 401, error: 'Invalid Bearer token' };
     }
-    return { ok: true, node };
+    return { ok: true, node, token };
   };
 
   // In Hono, `/api/nodes/*` matches both `/api/nodes` and `/api/nodes/...`, so registering
@@ -217,6 +217,75 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono {
         return c.json({ error: 'Node not found' }, 404);
       }
       return c.json({ error: 'Failed to fetch node status' }, 500);
+    }
+  });
+
+  router.post('/api/nodes/:id/rotate-token', async (c) => {
+    const auth = authenticateNode(c, c.req.param('id'));
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+    if (!deps.provisioner.rotateToken) {
+      return c.json({ error: 'Token rotation is unavailable' }, 500);
+    }
+
+    try {
+      const rotated = await deps.provisioner.rotateToken(auth.node.id);
+      c.header('Cache-Control', 'no-store');
+      return c.json(rotated, 200);
+    } catch (err) {
+      if (err instanceof NodeNotFoundError) {
+        return c.json({ error: 'Node not found' }, 404);
+      }
+      return c.json({ error: 'Failed to rotate node token' }, 500);
+    }
+  });
+
+  router.get('/api/nodes/:id/logs', async (c) => {
+    const auth = authenticateNode(c, c.req.param('id'));
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+
+    const rawTail = c.req.query('tail');
+    let tail = 100;
+    if (rawTail !== undefined) {
+      if (!/^\d+$/.test(rawTail)) {
+        return c.json({ error: 'tail must be a positive integer' }, 400);
+      }
+      const parsedTail = Number(rawTail);
+      if (!Number.isSafeInteger(parsedTail) || parsedTail < 1) {
+        return c.json({ error: 'tail must be a positive integer' }, 400);
+      }
+      tail = Math.min(parsedTail, 200);
+    }
+
+    if (!deps.provisioner.getLogs) {
+      return c.json({ error: 'Node logs are unavailable' }, 500);
+    }
+
+    try {
+      const result = await deps.provisioner.getLogs(auth.node.id, tail, [auth.token]);
+      const accept = (c.req.header('accept') ?? '').toLowerCase();
+      if (accept.includes('text/plain') && !accept.includes('application/json')) {
+        return new Response(result.lines.join('\n'), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      c.header('Cache-Control', 'no-store');
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof NodeNotFoundError) {
+        return c.json({ error: 'Node not found' }, 404);
+      }
+      if (err instanceof NodeNotReadyError) {
+        return c.json({ error: 'Node is not ready for logs' }, 503);
+      }
+      return c.json({ error: 'Failed to fetch node logs' }, 500);
     }
   });
 

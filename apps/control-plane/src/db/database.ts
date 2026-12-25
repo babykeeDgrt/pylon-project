@@ -17,6 +17,13 @@ CREATE TABLE IF NOT EXISTS nodes (
 
 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes (status);
 CREATE INDEX IF NOT EXISTS idx_nodes_expires_at ON nodes (expires_at);
+
+CREATE TABLE IF NOT EXISTS node_metrics (
+  node_id TEXT PRIMARY KEY,
+  total_requests INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  last_request_at TEXT
+);
 `;
 
 function isInMemoryPath(databasePath: string): boolean {

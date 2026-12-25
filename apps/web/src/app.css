@@ -46,13 +46,13 @@ pre,
 }
 
 /* Strong, consistent keyboard focus indicators */
-:where(a, button, input, summary, [tabindex]):focus-visible {
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
 	outline: 2px solid var(--accent-emerald);
 	outline-offset: 2px;
 }
 
 @media (forced-colors: active) {
-	:where(a, button, input, summary, [tabindex]):focus-visible {
+	:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
 		outline: 2px solid Highlight;
 	}
 }
