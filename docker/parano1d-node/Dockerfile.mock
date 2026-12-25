@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+
+FROM node:24-slim
+
+RUN groupadd --system --gid 10001 parano1d \
+  && useradd --system --uid 10001 --gid parano1d --create-home --home-dir /home/parano1d --shell /usr/sbin/nologin parano1d \
+  && mkdir -p /data \
+  && chown parano1d:parano1d /data \
+  && chmod 0700 /data
+
+COPY --chmod=0755 mock-node.mjs /usr/local/bin/mock-node.mjs
+COPY --chmod=0755 mock-cli.mjs /usr/local/bin/parano1d-cli
+COPY --chmod=0755 mock-cli.mjs /usr/local/bin/parano1d
+
+USER parano1d
+
+ENV HOME=/home/parano1d \
+    PARANO1D_MOCK=1 \
+    PARANO1D_DATA_DIR=/data \
+    PARANO1D_RPC_LISTEN=0.0.0.0:9602 \
+    NOID_RPC=http://127.0.0.1:9602
+
+VOLUME ["/data"]
+
+# Matches socat forwarder port in the real image (internal Docker network only)
+EXPOSE 9602
+
+ENTRYPOINT ["node", "/usr/local/bin/mock-node.mjs"]
