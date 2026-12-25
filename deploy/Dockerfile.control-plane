@@ -1,0 +1,99 @@
+# syntax=docker/dockerfile:1
+
+FROM node:24-bookworm-slim AS base
+
+ENV PNPM_HOME=/pnpm
+ENV PATH="${PNPM_HOME}:${PATH}"
+
+RUN npm install -g pnpm@11.8.0
+
+WORKDIR /app
+
+# ---------------------------------------------------------------------------
+# Stage 1: Install workspace deps & build shared, control-plane, and web
+# ---------------------------------------------------------------------------
+FROM base AS builder
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/shared/package.json ./packages/shared/
+COPY apps/control-plane/package.json ./apps/control-plane/
+COPY apps/web/package.json ./apps/web/
+
+RUN pnpm install --frozen-lockfile \
+  --filter @noid-cloud/shared \
+  --filter @noid-cloud/control-plane \
+  --filter @noid-cloud/web
+
+COPY packages/shared ./packages/shared
+COPY apps/control-plane ./apps/control-plane
+COPY apps/web ./apps/web
+
+RUN pnpm --filter @noid-cloud/shared build \
+  && pnpm --filter @noid-cloud/control-plane build \
+  && pnpm --filter @noid-cloud/web build
+
+# ---------------------------------------------------------------------------
+# Stage 2: Production-only node_modules for shared + control-plane
+# ---------------------------------------------------------------------------
+FROM base AS prod-deps
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/shared/package.json ./packages/shared/
+COPY apps/control-plane/package.json ./apps/control-plane/
+COPY apps/web/package.json ./apps/web/
+
+RUN pnpm install --prod --frozen-lockfile \
+  --filter @noid-cloud/shared \
+  --filter @noid-cloud/control-plane
+
+# ---------------------------------------------------------------------------
+# Stage 3: Runtime image with Docker CLI (speaks to mounted docker.sock)
+# ---------------------------------------------------------------------------
+FROM node:24-bookworm-slim AS runtime
+
+# Install only docker-ce-cli from Docker's official Debian repo so execFile('docker', ...)
+# works against the mounted /var/run/docker.sock without bundling dockerd.
+RUN set -eux; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg; \
+  install -m 0755 -d /etc/apt/keyrings; \
+  curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc; \
+  chmod a+r /etc/apt/keyrings/docker.asc; \
+  . /etc/os-release; \
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends docker-ce-cli; \
+  apt-get purge -y --auto-remove curl gnupg; \
+  rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY package.json pnpm-workspace.yaml ./
+COPY --from=prod-deps /app/node_modules ./node_modules
+# @noid-cloud/shared has no runtime dependencies, so it has no prod node_modules dir.
+COPY --from=prod-deps /app/apps/control-plane/node_modules ./apps/control-plane/node_modules
+
+COPY --from=builder /app/packages/shared/package.json ./packages/shared/
+COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder /app/apps/control-plane/package.json ./apps/control-plane/
+COPY --from=builder /app/apps/control-plane/dist ./apps/control-plane/dist
+COPY --from=builder /app/apps/web/build ./apps/web/build
+
+RUN mkdir -p /data && chmod 0700 /data
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=8080 \
+    DATABASE_PATH=/data/noid-cloud.db \
+    STATIC_DIR=/app/apps/web/build \
+    TRUST_PROXY=true
+
+VOLUME ["/data"]
+
+# Internal Compose network port only — never publish directly to host; expose via Caddy.
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "apps/control-plane/dist/index.js"]

@@ -1,0 +1,83 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in deploy/.env}
+      TLS_EMAIL: ${TLS_EMAIL:?Set TLS_EMAIL in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    # Keep Caddy isolated on the proxy network so tenant containers never share a network with it.
+    networks:
+      - proxy
+
+  control-plane:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.control-plane
+    restart: unless-stopped
+    # No published host ports — reachable only from Caddy over the internal proxy network.
+    expose:
+      - "8080"
+    environment:
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATABASE_PATH: /data/noid-cloud.db
+      STATIC_DIR: /app/apps/web/build
+      TRUST_PROXY: "true"
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://${DOMAIN}}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      DOCKER_NETWORK: ${DOCKER_NETWORK:-noid-cloud-net}
+      PARANO1D_IMAGE: ${PARANO1D_IMAGE:-noid-cloud/parano1d-node:v2.1.0}
+      PARANO1D_NETWORK: ${PARANO1D_NETWORK:-mainnet}
+      PARANO1D_MOCK: ${PARANO1D_MOCK:-false}
+      MAX_CONCURRENT_NODES: ${MAX_CONCURRENT_NODES:-5}
+      DEFAULT_NODE_TTL_HOURS: ${DEFAULT_NODE_TTL_HOURS:-24}
+      RPC_RATE_LIMIT_PER_MIN: ${RPC_RATE_LIMIT_PER_MIN:-120}
+      API_NODES_RATE_LIMIT_PER_MIN: ${API_NODES_RATE_LIMIT_PER_MIN:-30}
+      API_CREATE_NODE_RATE_LIMIT_PER_HOUR: ${API_CREATE_NODE_RATE_LIMIT_PER_HOUR:-5}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - control_plane_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    # Join both networks:
+    # - proxy: receives HTTPS-terminated traffic from Caddy
+    # - noid-cloud-net: reaches tenant <container-ip>:9602 directly over the Docker bridge
+    networks:
+      - proxy
+      - noid-cloud-net
+
+networks:
+  proxy:
+    driver: bridge
+  # Standard (non-internal) bridge so real parano1d tenant containers retain outbound P2P (:9600).
+  noid-cloud-net:
+    driver: bridge
+    name: ${DOCKER_NETWORK:-noid-cloud-net}
+
+volumes:
+  caddy_data:
+  caddy_config:
+  control_plane_data:

@@ -1,0 +1,34 @@
+{
+	email {$TLS_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Baseline security headers (avoid restrictive CSP until Clause/browser integration is locked).
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	# Allow slightly above MAX_RPC_BODY_BYTES (2,237,632 bytes) so the control plane
+	# returns a structured 413 JSON-RPC error instead of a bare proxy rejection.
+	request_body {
+		max_size 3MB
+	}
+
+	# Disable response buffering for streaming .tar.gz node backups.
+	handle /api/nodes/*/backup {
+		reverse_proxy control-plane:8080 {
+			flush_interval -1
+		}
+	}
+
+	# Forward /health, /api/*, /rpc/*, and static web assets to the Hono control plane.
+	# Caddy preserves Host and sets X-Forwarded-For / X-Forwarded-Proto by default.
+	handle {
+		reverse_proxy control-plane:8080
+	}
+}
