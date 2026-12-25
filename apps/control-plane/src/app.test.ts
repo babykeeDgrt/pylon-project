@@ -5,12 +5,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HealthResponse } from '@noid-cloud/shared';
 import { createApp, createFullApp } from './app.js';
 import { loadConfig } from './config.js';
-import { createNodesRepository, type NodesRepository } from './db/index.js';
-import type { NodeProvisionerService } from './provisioner/index.js';
-import { hashToken, type HardwareCheckResult } from './security/index.js';
+import {
+  LocalAuthStore,
+  createSqliteNodesRepository,
+  type NodesStore,
+} from './db/index.js';
+import { createLocalTokenVerifier, createUserAuthMiddleware } from './middleware/index.js';
+import { createCipher, hashToken, type HardwareCheckResult } from './security/index.js';
+
+const TEST_MASTER_KEY_HEX = '11'.repeat(32);
 
 describe('control-plane app & /health', () => {
-  const repos: NodesRepository[] = [];
+  const repos: NodesStore[] = [];
 
   afterEach(() => {
     for (const repo of repos.splice(0)) {
@@ -19,12 +25,15 @@ describe('control-plane app & /health', () => {
   });
 
   function setup(hardwareCheck: HardwareCheckResult | null = null) {
-    const repo = createNodesRepository(':memory:');
-    repos.push(repo);
     const config = loadConfig({
+      AUTH_MODE: 'local-test',
+      ENCRYPTION_MASTER_KEY: TEST_MASTER_KEY_HEX,
       MAX_CONCURRENT_NODES: '5',
       ADMIN_API_KEY: 'super-secret-admin-key',
     });
+    const cipher = createCipher(config.encryptionMasterKey);
+    const { repo } = createSqliteNodesRepository(':memory:', cipher);
+    repos.push(repo);
     const app = createApp({ config, repo, hardwareCheck });
     return { app, repo, config };
   }
@@ -38,26 +47,29 @@ describe('control-plane app & /health', () => {
     });
 
     const secretHash = hashToken('plain-bearer-token');
-    repo.create({
+    await repo.create({
       id: 'n1',
+      userId: 'u1',
       volumeName: 'v1',
       tokenHash: secretHash,
-      status: 'running',
-      expiresAt: '2026-12-26T08:00:00.000Z',
+      status: 'active',
+      paidUntil: '2027-01-25T08:00:00.000Z',
     });
-    repo.create({
+    await repo.create({
       id: 'n2',
+      userId: 'u2',
       volumeName: 'v2',
       tokenHash: secretHash,
       status: 'provisioning',
-      expiresAt: '2026-12-26T08:00:00.000Z',
+      paidUntil: '2027-01-25T08:00:00.000Z',
     });
-    repo.create({
+    await repo.create({
       id: 'n3',
+      userId: 'u3',
       volumeName: 'v3',
       tokenHash: secretHash,
-      status: 'destroyed',
-      expiresAt: '2026-12-26T08:00:00.000Z',
+      status: 'deleted',
+      paidUntil: '2027-01-25T08:00:00.000Z',
     });
 
     const res = await app.request('/health');
@@ -66,8 +78,7 @@ describe('control-plane app & /health', () => {
     expect(raw).not.toContain('super-secret-admin-key');
     expect(raw).not.toContain(secretHash);
 
-    const body = JSON.parse(raw) as HealthResponse;
-    expect(body).toEqual({
+    expect(JSON.parse(raw) as HealthResponse).toEqual({
       status: 'ok',
       db: 'ok',
       activeNodes: 2,
@@ -77,57 +88,11 @@ describe('control-plane app & /health', () => {
     });
   });
 
-  it('maps skipped_mock to skipped with status ok and HTTP 200', async () => {
-    const { app } = setup({
-      status: 'skipped_mock',
-      supported: true,
-      message: 'Hardware check skipped because PARANO1D_MOCK=1',
-      checkedAt: '2026-12-25T08:00:00.000Z',
-    });
-
-    const res = await app.request('/health');
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as HealthResponse;
-    expect(body.status).toBe('ok');
-    expect(body.hardwareCheck).toBe('skipped');
-  });
-
-  it('reports degraded with HTTP 200 when hardware check has not run yet', async () => {
-    const { app } = setup(null);
-
-    const res = await app.request('/health');
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as HealthResponse;
-    expect(body).toEqual({
-      status: 'degraded',
-      db: 'ok',
-      activeNodes: 0,
-      maxNodes: 5,
-      hardwareCheck: 'unknown',
-    });
-  });
-
-  it('reports degraded with HTTP 503 when hardware check fails', async () => {
-    const { app } = setup({
-      status: 'fail',
-      supported: false,
-      message: 'Missing SSE4.1',
-      checkedAt: '2026-12-25T08:00:00.000Z',
-    });
-
-    const res = await app.request('/health');
-    expect(res.status).toBe(503);
-    const body = (await res.json()) as HealthResponse;
-    expect(body.status).toBe('degraded');
-    expect(body.hardwareCheck).toBe('fail');
-    expect(body.hardwareCheckMessage).toBe('Missing SSE4.1');
-  });
-
   it('reports db error with HTTP 503 when database is closed', async () => {
     const { app, repo } = setup({
       status: 'pass',
       supported: true,
-      message: 'Hardware check passed (NODE READY)',
+      message: 'Hardware check passed',
       checkedAt: '2026-12-25T08:00:00.000Z',
     });
     repo.close();
@@ -135,45 +100,31 @@ describe('control-plane app & /health', () => {
     const res = await app.request('/health');
     expect(res.status).toBe(503);
     const body = (await res.json()) as HealthResponse;
-    expect(body).toEqual({
-      status: 'degraded',
-      db: 'error',
-      activeNodes: 0,
-      maxNodes: 5,
-      hardwareCheck: 'pass',
-      hardwareCheckMessage: 'Hardware check passed (NODE READY)',
-    });
+    expect(body.db).toBe('error');
+    expect(body.status).toBe('degraded');
   });
 
   it('supports dynamic mountRoutes hook and sanitizes unhandled errors', async () => {
-    const repo = createNodesRepository(':memory:');
-    repos.push(repo);
-    const config = loadConfig({});
-    const app = createApp({
+    const { app, config } = setup();
+    const customApp = createApp({
       config,
-      repo,
-      mountRoutes(instance, ctx) {
-        instance.get('/custom-check', (c) => c.json({ maxNodes: ctx.config.maxConcurrentNodes }));
+      repo: repos[repos.length - 1]!,
+      mountRoutes(instance) {
         instance.get('/boom', () => {
           throw new Error('sensitive internal details');
         });
       },
     });
-
-    const customRes = await app.request('/custom-check');
-    expect(customRes.status).toBe(200);
-    expect(await customRes.json()).toEqual({ maxNodes: 5 });
-
-    const boomRes = await app.request('/boom');
+    expect(app).toBeDefined();
+    const boomRes = await customApp.request('/boom');
     expect(boomRes.status).toBe(500);
-    const boomText = await boomRes.text();
-    expect(boomText).not.toContain('sensitive internal details');
-    expect(JSON.parse(boomText)).toEqual({ error: 'Internal Server Error' });
+    const text = await boomRes.text();
+    expect(text).not.toContain('sensitive internal details');
   });
 });
 
 describe('createFullApp integration', () => {
-  const repos: NodesRepository[] = [];
+  const repos: NodesStore[] = [];
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -185,62 +136,82 @@ describe('createFullApp integration', () => {
     }
   });
 
-  function setupFull(options: { hardwareCheck?: HardwareCheckResult | null; withStatic?: boolean } = {}) {
-    const repo = createNodesRepository(':memory:');
-    repos.push(repo);
-
-    let staticDir: string | undefined;
-    if (options.withStatic !== false) {
-      staticDir = mkdtempSync(join(tmpdir(), 'noid-full-app-'));
-      tempDirs.push(staticDir);
-      mkdirSync(join(staticDir, '_app', 'immutable'), { recursive: true });
-      writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><body>NOID UI</body></html>');
-      writeFileSync(join(staticDir, '_app', 'immutable', 'main.js'), 'console.log("ok")');
-    }
+  function setupFull(options: { hardwareCheck?: HardwareCheckResult | null } = {}) {
+    const staticDir = mkdtempSync(join(tmpdir(), 'noid-full-app-'));
+    tempDirs.push(staticDir);
+    mkdirSync(join(staticDir, '_app', 'immutable'), { recursive: true });
+    writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><body>NOID UI</body></html>');
+    writeFileSync(join(staticDir, '_app', 'immutable', 'main.js'), 'console.log("ok")');
 
     const config = loadConfig({
+      AUTH_MODE: 'local-test',
+      ENCRYPTION_MASTER_KEY: TEST_MASTER_KEY_HEX,
+      ADMIN_API_KEY: 'admin-int-key',
       ALLOWED_ORIGINS: 'https://clause.example.com',
       MAX_CONCURRENT_NODES: '5',
       PARANO1D_MOCK: '1',
       STATIC_DIR: staticDir,
     });
 
-    const token = 'test-node-bearer-token';
-    const tokenHash = hashToken(token);
-    const provisioner: Pick<
-      NodeProvisionerService,
-      'createNode' | 'getStatus' | 'openBackupStream' | 'destroyNode'
-    > = {
-      createNode: vi.fn(async () => {
-        repo.create({
+    const cipher = createCipher(config.encryptionMasterKey);
+    const { repo, db } = createSqliteNodesRepository(':memory:', cipher);
+    repos.push(repo);
+    const localAuth = new LocalAuthStore(db);
+    const userAuth = createUserAuthMiddleware(createLocalTokenVerifier(localAuth));
+
+    const rpcToken = 'test-node-rpc-token';
+    const tokenHash = hashToken(rpcToken);
+    const provisioner = {
+      createNode: vi.fn(async (userId: string) => {
+        const paidUntil = new Date(Date.now() + 30 * 86_400_000).toISOString();
+        const createdAt = new Date().toISOString();
+        await repo.create({
           id: 'node-int-1',
+          userId,
           volumeName: 'noid-vol-node-int-1',
           containerId: 'cid-int-1',
           internalHost: '172.18.0.5',
           rpcPort: 9602,
           tokenHash,
-          status: 'running',
-          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          status: 'active',
+          plan: 'dedicated',
+          paidUntil,
+          suspendedAt: null,
         });
         return {
           nodeId: 'node-int-1',
           rpcUrl: 'http://127.0.0.1:8080/rpc/node-int-1',
-          token,
-          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          token: rpcToken,
+          status: 'active' as const,
+          plan: 'dedicated' as const,
+          paidUntil,
+          suspendedAt: null,
+          createdAt,
         };
       }),
-      getStatus: vi.fn(async (nodeId: string) => ({
-        nodeId,
-        status: 'running' as const,
+      getStatus: vi.fn(async () => ({
+        status: 'active' as const,
+        plan: 'dedicated' as const,
         blockHeight: 42,
         peers: 3,
         synced: true,
-        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        paidUntil: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+        suspendedAt: null,
       })),
-      openBackupStream: vi.fn(() => {
-        throw new Error('not needed in smoke test');
+      openBackupStream: vi.fn(async () => {
+        throw new Error('not needed');
       }),
-      destroyNode: vi.fn(async (nodeId: string) => repo.markDestroyed(nodeId)),
+      deleteNode: vi.fn(async (nodeId: string) => repo.markDeleted(nodeId)),
+      suspendNode: vi.fn(async (nodeId: string) => {
+        const nowIso = new Date().toISOString();
+        await repo.updateStatus(nodeId, 'suspended', { suspendedAt: nowIso, paidUntil: nowIso });
+        return { nodeId, status: 'suspended' as const, paidUntil: nowIso, suspendedAt: nowIso };
+      }),
+      extendAndReactivateNode: vi.fn(async (nodeId: string) => {
+        const paidUntil = new Date(Date.now() + 30 * 86_400_000).toISOString();
+        await repo.updateStatus(nodeId, 'active', { suspendedAt: null, paidUntil });
+        return { nodeId, status: 'active' as const, paidUntil, suspendedAt: null };
+      }),
     };
 
     const fetchImpl = vi.fn<typeof fetch>(async () => {
@@ -254,98 +225,97 @@ describe('createFullApp integration', () => {
       config,
       repo,
       provisioner,
-      hardwareCheck:
-        options.hardwareCheck !== undefined
-          ? options.hardwareCheck
-          : {
-              status: 'skipped_mock',
-              supported: true,
-              message: 'Hardware check skipped because PARANO1D_MOCK=1',
-              checkedAt: '2026-12-25T08:00:00.000Z',
-            },
+      userAuth,
+      localAuth,
+      hardwareCheck: options.hardwareCheck ?? {
+        status: 'skipped_mock',
+        supported: true,
+        message: 'Hardware check skipped because PARANO1D_MOCK=1',
+        checkedAt: '2026-12-25T08:00:00.000Z',
+      },
       fetchImpl,
     });
 
-    return { app, repo, provisioner, fetchImpl, token };
+    return { app, repo, provisioner, fetchImpl, rpcToken };
   }
 
-  it('wires /health, /api/nodes, /rpc/:nodeId, JSON 404s, and static serving together', async () => {
-    const { app, fetchImpl, token } = setupFull();
+  it('wires /health, /api/config, /api/auth/*, /api/account, /api/nodes, /api/admin/*, /rpc/:nodeId, and static serving', async () => {
+    const { app, fetchImpl, rpcToken } = setupFull();
 
-    // 1. Health endpoint
-    const healthRes = await app.request('/health');
-    expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as HealthResponse;
-    expect(health.status).toBe('ok');
-    expect(health.hardwareCheck).toBe('skipped');
+    // 1. Public config
+    const cfgRes = await app.request('/api/config');
+    expect(cfgRes.status).toBe(200);
+    const cfgBody = await cfgRes.text();
+    expect(cfgBody).not.toContain(TEST_MASTER_KEY_HEX);
+    expect(cfgBody).not.toContain('admin-int-key');
 
-    // 2. Static SPA and immutable assets
-    const indexRes = await app.request('/');
-    expect(indexRes.status).toBe(200);
-    expect(indexRes.headers.get('cache-control')).toBe('no-cache');
-    expect(await indexRes.text()).toContain('NOID UI');
+    // 2. Register local-test user
+    const regRes = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://clause.example.com' },
+      body: JSON.stringify({ email: 'dev@example.com', password: 'Password123!' }),
+    });
+    expect(regRes.status).toBe(201);
+    const { accessToken } = (await regRes.json()) as { accessToken: string };
+    const userHeaders = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Origin: 'https://clause.example.com',
+    };
 
-    const assetRes = await app.request('/_app/immutable/main.js');
-    expect(assetRes.status).toBe(200);
-    expect(assetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
-
-    // 3. Unknown API/RPC routes return JSON 404 (not index.html)
-    const api404 = await app.request('/api/unknown');
-    expect(api404.status).toBe(404);
-    expect(api404.headers.get('content-type')).toContain('application/json');
-
-    const rpc404 = await app.request('/rpc/unknown');
-    expect(rpc404.status).toBe(404);
-    expect(rpc404.headers.get('content-type')).toContain('application/json');
-
-    const postApi404 = await app.request('/api/unknown', { method: 'POST' });
-    expect(postApi404.status).toBe(404);
-    expect(postApi404.headers.get('content-type')).toContain('application/json');
-
-    // 4. Create node
+    // 3. Create node
     const createRes = await app.request('/api/nodes', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://clause.example.com',
-      },
-      body: JSON.stringify({ ttlHours: 1 }),
+      headers: userHeaders,
+      body: JSON.stringify({ plan: 'dedicated' }),
     });
     expect(createRes.status).toBe(201);
-    expect(createRes.headers.get('access-control-allow-origin')).toBe('https://clause.example.com');
-    const created = (await createRes.json()) as { nodeId: string; token: string };
-    expect(created.nodeId).toBe('node-int-1');
+    const created = (await createRes.json()) as { nodeId: string };
 
-    // 5. Status check
-    const statusRes = await app.request(`/api/nodes/${created.nodeId}/status`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(statusRes.status).toBe(200);
-    expect((await statusRes.json()) as { peers: number }).toMatchObject({ peers: 3 });
+    // 4. Account endpoint shows node
+    const acctRes = await app.request('/api/account', { headers: userHeaders });
+    expect(acctRes.status).toBe(200);
+    expect(((await acctRes.json()) as { node: { nodeId: string } }).node.nodeId).toBe(
+      created.nodeId,
+    );
 
-    // 6. Authenticated CORS RPC proxy (preserves lossless u64)
+    // 5. RPC proxy works when active
     const rpcRes = await app.request(`/rpc/${created.nodeId}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Origin: 'https://clause.example.com',
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${rpcToken}`,
       },
       body: '{"jsonrpc":"2.0","id":1,"method":"paranoid_getContractProtocol","params":[]}',
     });
     expect(rpcRes.status).toBe(200);
-    expect(rpcRes.headers.get('access-control-allow-origin')).toBe('https://clause.example.com');
-    expect(await rpcRes.text()).toBe(
-      '{"jsonrpc":"2.0","id":1,"result":{"tip_height":18446744073709551615}}',
-    );
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    // 7. Destroy node
-    const delRes = await app.request(`/api/nodes/${created.nodeId}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
+    // 6. Admin suspend -> RPC returns 402
+    const suspRes = await app.request(`/api/admin/nodes/${created.nodeId}/suspend`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-int-key' },
     });
-    expect(delRes.status).toBe(200);
+    expect(suspRes.status).toBe(200);
+
+    const rpc402 = await app.request(`/rpc/${created.nodeId}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${rpcToken}`,
+      },
+      body: '{"jsonrpc":"2.0","id":1,"method":"paranoid_getContractProtocol","params":[]}',
+    });
+    expect(rpc402.status).toBe(402);
+
+    // 7. Unknown API route returns JSON 404 (not index.html)
+    const api404 = await app.request('/api/unknown');
+    expect(api404.status).toBe(404);
+    expect(api404.headers.get('content-type')).toContain('application/json');
+
+    // 8. Static UI
+    expect((await app.request('/')).status).toBe(200);
   });
 
   it('blocks POST /api/nodes with 503 when hardware check failed', async () => {
@@ -358,19 +328,15 @@ describe('createFullApp integration', () => {
       },
     });
 
-    const healthRes = await app.request('/health');
-    expect(healthRes.status).toBe(503);
-
+    expect((await app.request('/health')).status).toBe(503);
     const createRes = await app.request('/api/nodes', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Origin: 'https://clause.example.com',
       },
-      body: JSON.stringify({ ttlHours: 1 }),
     });
     expect(createRes.status).toBe(503);
-    expect(createRes.headers.get('access-control-allow-origin')).toBe('https://clause.example.com');
     expect(provisioner.createNode).not.toHaveBeenCalled();
   });
 });

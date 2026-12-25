@@ -9,7 +9,7 @@ import {
   type JsonRpcId,
 } from '@noid-cloud/shared';
 import type { AppConfig } from '../config.js';
-import type { NodesRepository } from '../db/nodes-repository.js';
+import type { NodesStore } from '../db/types.js';
 import { createCorsPolicy, type CorsDecision } from '../middleware/cors.js';
 import {
   applyRateLimitHeaders,
@@ -28,8 +28,8 @@ const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 export interface RpcRouteDeps {
   config: Pick<AppConfig, 'allowedOrigins' | 'rpcRateLimitPerMin' | 'rpcUpstreamTimeoutMs'>;
-  repo: Pick<NodesRepository, 'findById'> & {
-    recordRpcMetric?: (nodeId: string, isError: boolean) => void;
+  repo: Pick<NodesStore, 'findById'> & {
+    recordRpcMetric?: (nodeId: string, isError: boolean) => Promise<void> | void;
   };
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -149,9 +149,9 @@ function isTimeoutError(err: unknown): boolean {
   return name === 'TimeoutError' || name === 'AbortError';
 }
 
-function isNodeExpired(expiresAt: string, nowMs: number): boolean {
-  const expiresAtMs = Date.parse(expiresAt);
-  return Number.isNaN(expiresAtMs) || expiresAtMs <= nowMs;
+function isPaidPeriodExpired(paidUntil: string, nowMs: number): boolean {
+  const paidUntilMs = Date.parse(paidUntil);
+  return Number.isNaN(paidUntilMs) || paidUntilMs <= nowMs;
 }
 
 function pickTighterRateLimit(a: RateLimitResult, b: RateLimitResult): RateLimitResult {
@@ -205,14 +205,16 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
 
   const recordMetric = (nodeId: string, isError: boolean): void => {
     try {
-      deps.repo.recordRpcMetric?.(nodeId, isError);
+      void Promise.resolve(deps.repo.recordRpcMetric?.(nodeId, isError)).catch(() => {
+        // Metrics recording must never break RPC forwarding.
+      });
     } catch {
       // Metrics recording must never break RPC forwarding.
     }
   };
 
   const rpcError = (
-    status: 400 | 401 | 403 | 404 | 413 | 429 | 502 | 503 | 504,
+    status: 400 | 401 | 402 | 403 | 404 | 413 | 429 | 502 | 503 | 504,
     code: number,
     message: string,
     options: {
@@ -265,17 +267,17 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 4. Look up node and reject missing, destroyed, or expired records.
+    // 4. Look up node and reject missing or deleted records.
     const nodeId = c.req.param('nodeId');
-    const node = deps.repo.findById(nodeId);
-    if (!node || node.status === 'destroyed' || isNodeExpired(node.expiresAt, now())) {
+    const node = await deps.repo.findById(nodeId);
+    if (!node || node.status === 'deleted') {
       return rpcError(404, JSON_RPC_ERROR_CODES.NODE_NOT_FOUND, 'Node not found', {
         corsDecision,
         rateLimit: ipRateLimit,
       });
     }
 
-    // 5. Constant-time SHA-256 token verification.
+    // 5. Constant-time SHA-256 token verification (before revealing 402 suspended state).
     if (!verifyToken(token, node.tokenHash)) {
       return rpcError(401, JSON_RPC_ERROR_CODES.UNAUTHORIZED, 'Invalid Bearer token', {
         corsDecision,
@@ -294,8 +296,23 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 7. Ensure node is running with a safe internal host and valid port (SSRF hardening).
-    if (node.status !== 'running' || !node.internalHost) {
+    // 7. Enforce billing suspension / past-due gate (HTTP 402 Payment Required).
+    if (
+      node.status === 'suspended' ||
+      (node.status === 'active' && isPaidPeriodExpired(node.paidUntil, now()))
+    ) {
+      recordMetric(node.id, true);
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      corsPolicy.applyHeaders(headers, corsDecision, false);
+      applyRateLimitHeaders(headers, rateLimit);
+      return new Response(
+        JSON.stringify({ error: 'Node suspended: payment required' }),
+        { status: 402, headers },
+      );
+    }
+
+    // 8. Ensure node is active with a safe internal host and valid port (SSRF hardening).
+    if (node.status !== 'active' || !node.internalHost) {
       recordMetric(node.id, true);
       return rpcError(503, JSON_RPC_ERROR_CODES.UPSTREAM_ERROR, 'Node is not ready', {
         corsDecision,
@@ -311,7 +328,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 8. Early-reject oversized Content-Length before reading body.
+    // 9. Early-reject oversized Content-Length before reading body.
     if (isContentLengthTooLarge(c.req.header('content-length'), MAX_RPC_BODY_BYTES)) {
       recordMetric(node.id, true);
       return rpcError(
@@ -322,7 +339,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       );
     }
 
-    // 9. Stream-read raw request body with strict byte cap.
+    // 10. Stream-read raw request body with strict byte cap.
     const bodyRead = await readStreamWithLimit(c.req.raw.body, MAX_RPC_BODY_BYTES);
     if (!bodyRead.ok) {
       recordMetric(node.id, true);
@@ -340,7 +357,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 10. Parse JSON only to validate envelope & method(s); never re-serialize before forwarding.
+    // 11. Parse JSON only to validate envelope & method(s); never re-serialize before forwarding.
     let parsed: unknown;
     try {
       parsed = JSON.parse(bodyRead.text);
@@ -362,7 +379,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 11. RPC method denylist check (reject single call or entire batch if any method is blocked).
+    // 12. RPC method denylist check (reject single call or entire batch if any method is blocked).
     if (validated.kind === 'single') {
       if (isBlockedRpcMethod(validated.request.method)) {
         recordMetric(node.id, true);
@@ -393,7 +410,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
     const errorId: JsonRpcId =
       validated.kind === 'single' ? (validated.request.id ?? null) : null;
 
-    // 12. Forward verbatim raw body with Origin & Authorization stripped.
+    // 13. Forward verbatim raw body with Origin & Authorization stripped.
     let upstreamResponse: Response;
     try {
       upstreamResponse = await fetchFn(upstreamUrl.toString(), {
@@ -419,7 +436,7 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    // 13. Reject 3xx redirects, enforce upstream body size cap, and return raw response verbatim.
+    // 14. Reject 3xx redirects, enforce upstream body size cap, and return raw response verbatim.
     if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
       await upstreamResponse.body?.cancel().catch(() => {});
       recordMetric(node.id, true);
@@ -430,7 +447,12 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
       });
     }
 
-    if (isContentLengthTooLarge(upstreamResponse.headers.get('content-length') ?? undefined, MAX_RPC_BODY_BYTES)) {
+    if (
+      isContentLengthTooLarge(
+        upstreamResponse.headers.get('content-length') ?? undefined,
+        MAX_RPC_BODY_BYTES,
+      )
+    ) {
       await upstreamResponse.body?.cancel().catch(() => {});
       recordMetric(node.id, true);
       return rpcError(

@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import type { DatabaseHealthStatus, HealthCheckStatus, HealthResponse } from '@noid-cloud/shared';
-import type { NodesRepository } from '../db/nodes-repository.js';
+import type { NodesStore } from '../db/types.js';
 import { toHealthHardwareStatus, type HardwareCheckResult } from '../security/hardware.js';
 
 export interface HealthRouteDeps {
-  repo: Pick<NodesRepository, 'ping' | 'countActive'>;
+  repo: Pick<NodesStore, 'ping' | 'countActive'>;
   maxNodes: number;
   getHardwareCheck: () => HardwareCheckResult | null;
 }
@@ -17,18 +17,18 @@ export interface HealthRouteDeps {
 export function createHealthRoute(deps: HealthRouteDeps): Hono {
   const router = new Hono();
 
-  router.get('/', (c) => {
+  router.get('/', async (c) => {
     let db: DatabaseHealthStatus = 'error';
     let activeNodes = 0;
 
-    if (deps.repo.ping()) {
-      try {
-        activeNodes = deps.repo.countActive();
+    try {
+      if (await deps.repo.ping()) {
+        activeNodes = await deps.repo.countActive();
         db = 'ok';
-      } catch {
-        db = 'error';
-        activeNodes = 0;
       }
+    } catch {
+      db = 'error';
+      activeNodes = 0;
     }
 
     const hwResult = deps.getHardwareCheck();

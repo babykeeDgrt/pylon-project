@@ -4,20 +4,26 @@
 	import {
 		formatMicronoidAsNoid,
 		formatMicronoidRaw,
-		type ActiveNodeSession
+		type ActiveNodeContext
 	} from '$lib/format';
 	import CopyField from './CopyField.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
-		session,
+		node,
+		accessToken,
 		nodeStatus,
+		isSuspended,
 		nodeGone,
+		onUnauthorized,
 		onAnnounce
 	}: {
-		session: ActiveNodeSession;
+		node: ActiveNodeContext;
+		accessToken: string;
 		nodeStatus: NodeStatusResponse | null;
+		isSuspended: boolean;
 		nodeGone: boolean;
+		onUnauthorized: () => void;
 		onAnnounce: (message: string) => void;
 	} = $props();
 
@@ -29,13 +35,15 @@
 	let walletAddress = $derived(nodeStatus?.wallet?.address ?? null);
 	let walletBalanceRaw = $derived(nodeStatus?.wallet?.balanceMicronoid ?? null);
 	let walletStatusLabel = $derived(
-		nodeGone || nodeStatus?.status === 'error' || nodeStatus?.status === 'destroyed'
+		nodeGone || nodeStatus?.status === 'deleted'
 			? 'Unavailable'
-			: nodeStatus === null || nodeStatus.status === 'provisioning'
-				? 'Initializing…'
-				: nodeStatus.wallet === undefined
-					? 'Unavailable'
-					: 'Initializing…'
+			: isSuspended
+				? 'Sealed while node is suspended'
+				: nodeStatus === null || nodeStatus.status === 'provisioning'
+					? 'Initializing…'
+					: nodeStatus.wallet === undefined
+						? 'Unavailable'
+						: 'Initializing…'
 	);
 
 	async function handleBackup() {
@@ -44,8 +52,8 @@
 		backupNotice = null;
 		try {
 			const { blob, filename, includesWallet, isEmpty } = await downloadNodeBackup(
-				session.nodeId,
-				session.token,
+				node.nodeId,
+				accessToken,
 				includeWallet
 			);
 			triggerBlobDownload(blob, filename);
@@ -58,6 +66,10 @@
 				onAnnounce(`Backup download started: ${filename}`);
 			}
 		} catch (err) {
+			if (err instanceof ApiError && err.status === 401) {
+				onUnauthorized();
+				return;
+			}
 			const message =
 				err instanceof ApiError ? err.message : 'Failed to download backup archive.';
 			backupError = message;
@@ -78,7 +90,8 @@
 			<div>
 				<h2 id="wallet-heading" class="text-base font-semibold text-zinc-100">Node Wallet</h2>
 				<p class="mt-1 text-xs leading-relaxed text-zinc-400">
-					Built-in wallet managed by this ephemeral <code class="font-mono text-zinc-300">parano1d</code> container.
+					Built-in wallet managed inside your dedicated
+					<code class="font-mono text-zinc-300">parano1d</code> node volume.
 				</p>
 			</div>
 			<Icon name="wallet" class="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
@@ -153,13 +166,30 @@
 				<h2 id="backup-heading" class="text-base font-semibold text-zinc-100">Backup Archive</h2>
 				<p class="mt-1 text-xs leading-relaxed text-zinc-400">
 					Downloads a <code class="font-mono text-zinc-300">.tar.gz</code> snapshot containing
-					contract journals and receipts using an authenticated header request. Transient sync
+					contract journals and receipts using your authenticated account session. Transient sync
 					caches and lockfiles (<code class="font-mono text-zinc-300">snapshot-header-staging</code>,
 					<code class="font-mono text-zinc-300">snapshot-staging</code>,
 					<code class="font-mono text-zinc-300">snapshot-exports</code>,
 					<code class="font-mono text-zinc-300">mdbx.lck</code>) are excluded.
 				</p>
 			</div>
+
+			{#if isSuspended}
+				<div
+					data-testid="suspended-backup-note"
+					role="note"
+					class="flex items-start gap-2.5 rounded-lg border border-emerald-500/35 bg-emerald-950/30 p-3.5 text-xs leading-relaxed text-emerald-100"
+				>
+					<Icon name="lock" class="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+					<p>
+						<strong class="font-semibold text-emerald-200">Backup available while suspended.</strong>
+						Enabling <code class="font-mono text-emerald-200">?include_wallet=1</code> decrypts
+						sealed keys (<code class="font-mono text-emerald-200">wallet.key</code>,
+						<code class="font-mono text-emerald-200">p2p_identity.key</code>) in memory directly
+						into the archive stream without writing plaintext to disk.
+					</p>
+				</div>
+			{/if}
 
 			<div class="rounded-lg border border-zinc-800 bg-zinc-950 p-3.5">
 				<div class="flex items-start gap-2.5">

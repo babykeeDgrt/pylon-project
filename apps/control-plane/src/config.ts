@@ -4,22 +4,41 @@ import {
   DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_DOCKER_NETWORK,
   DEFAULT_NODE_TTL_HOURS,
+  DEFAULT_PAID_PERIOD_DAYS,
+  DEFAULT_SUSPENDED_GRACE_DAYS,
   MAX_CONCURRENT_NODES,
   RPC_GATEWAY_PORT,
   RPC_RATE_LIMIT_PER_MIN,
   RPC_UPSTREAM_TIMEOUT_MS,
+  isAuthMode,
   validateTtlHours,
+  type AuthMode,
 } from '@noid-cloud/shared';
 import {
   DEFAULT_NODE_CPU_LIMIT,
   DEFAULT_NODE_MEMORY_LIMIT,
   SAFE_RESOURCE_LIMIT_RE,
 } from './provisioner/docker.js';
+import { parseMasterKey } from './security/index.js';
+
+/**
+ * Deterministic 32-byte key used ONLY when `AUTH_MODE=local-test` and `NODE_ENV !== 'production'`
+ * and `ENCRYPTION_MASTER_KEY` is omitted. Never used in `supabase` mode or production.
+ */
+export const LOCAL_TEST_DEFAULT_KEY_HEX =
+  '30312d6c6f63616c2d746573742d6f6e6c792d6b65792d303030303030303031';
 
 export interface AppConfig {
   port: number;
   host: string;
   databasePath: string;
+  authMode: AuthMode;
+  supabaseUrl: string | undefined;
+  supabaseAnonKey: string | undefined;
+  supabaseServiceRoleKey: string | undefined;
+  encryptionMasterKey: Buffer;
+  suspendedGraceDays: number;
+  paidPeriodDays: number;
   dockerNetwork: string;
   parano1dImage: string;
   parano1dMockImage: string;
@@ -138,6 +157,45 @@ export function parseAllowedOrigins(raw: string | undefined): readonly string[] 
  * Loads and validates typed control-plane configuration from environment variables.
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const rawAuthMode = parseOptionalString(env.AUTH_MODE) ?? 'supabase';
+  if (!isAuthMode(rawAuthMode)) {
+    throw new Error(`Invalid AUTH_MODE: "${rawAuthMode}" (expected "supabase" or "local-test")`);
+  }
+  const authMode: AuthMode = rawAuthMode;
+  const isProduction = parseOptionalString(env.NODE_ENV) === 'production';
+
+  const supabaseUrl = parseOptionalUrl(env.SUPABASE_URL);
+  const supabaseAnonKey = parseOptionalString(env.SUPABASE_ANON_KEY);
+  const supabaseServiceRoleKey = parseOptionalString(env.SUPABASE_SERVICE_ROLE_KEY);
+
+  let encryptionMasterKey: Buffer;
+  const rawMasterKey = env.ENCRYPTION_MASTER_KEY;
+  if (rawMasterKey !== undefined && rawMasterKey.trim().length > 0) {
+    encryptionMasterKey = parseMasterKey(rawMasterKey);
+  } else if (authMode === 'supabase' || isProduction) {
+    throw new Error(
+      'ENCRYPTION_MASTER_KEY is required when AUTH_MODE=supabase or NODE_ENV=production',
+    );
+  } else {
+    encryptionMasterKey = parseMasterKey(LOCAL_TEST_DEFAULT_KEY_HEX);
+  }
+
+  if (authMode === 'supabase') {
+    const missing: string[] = [];
+    if (!supabaseUrl) {
+      missing.push('SUPABASE_URL');
+    }
+    if (!supabaseAnonKey) {
+      missing.push('SUPABASE_ANON_KEY');
+    }
+    if (!supabaseServiceRoleKey) {
+      missing.push('SUPABASE_SERVICE_ROLE_KEY');
+    }
+    if (missing.length > 0) {
+      throw new Error(`Missing required environment variable(s) for AUTH_MODE=supabase: ${missing.join(', ')}`);
+    }
+  }
+
   const defaultNodeTtlHours = parseIntInRange(
     'DEFAULT_NODE_TTL_HOURS',
     env.DEFAULT_NODE_TTL_HOURS,
@@ -154,6 +212,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     port: parseIntInRange('PORT', env.PORT, 8080, 1, 65535),
     host: parseStringWithDefault(env.HOST, '0.0.0.0'),
     databasePath: parseStringWithDefault(env.DATABASE_PATH, './data/noid-cloud.db'),
+    authMode,
+    supabaseUrl,
+    supabaseAnonKey,
+    supabaseServiceRoleKey,
+    encryptionMasterKey,
+    suspendedGraceDays: parseIntInRange(
+      'SUSPENDED_GRACE_DAYS',
+      env.SUSPENDED_GRACE_DAYS,
+      DEFAULT_SUSPENDED_GRACE_DAYS,
+      1,
+      365,
+    ),
+    paidPeriodDays: parseIntInRange(
+      'PAID_PERIOD_DAYS',
+      env.PAID_PERIOD_DAYS,
+      DEFAULT_PAID_PERIOD_DAYS,
+      1,
+      3650,
+    ),
     dockerNetwork: parseStringWithDefault(env.DOCKER_NETWORK, DEFAULT_DOCKER_NETWORK),
     parano1dImage: parseStringWithDefault(env.PARANO1D_IMAGE, 'noid-cloud/parano1d-node:local'),
     parano1dMockImage: parseStringWithDefault(

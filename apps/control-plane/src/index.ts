@@ -4,27 +4,38 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { createFullApp } from './app.js';
 import { loadConfig, type AppConfig } from './config.js';
-import { createNodesRepository, type NodesRepository } from './db/index.js';
 import {
-  DEFAULT_REAPER_INTERVAL_MS,
+  LocalAuthStore,
+  createSqliteNodesRepository,
+  createSupabaseNodesRepository,
+  type NodesStore,
+} from './db/index.js';
+import {
+  createLocalTokenVerifier,
+  createSupabaseTokenVerifier,
+  createUserAuthMiddleware,
+} from './middleware/index.js';
+import {
+  DEFAULT_LIFECYCLE_INTERVAL_MS,
   createDockerClient,
+  createLifecycleWorker,
   createNodeProvisionerService,
-  createTtlReaper,
-  type TtlReaper,
+  type LifecycleWorker,
 } from './provisioner/index.js';
-import { checkHardware, type HardwareCheckResult } from './security/index.js';
+import { checkHardware, createCipher, type HardwareCheckResult } from './security/index.js';
 
 export interface StartedServer {
   config: AppConfig;
-  repo: NodesRepository;
-  reaper: TtlReaper;
+  repo: NodesStore;
+  lifecycleWorker: LifecycleWorker;
   hardwareCheck: HardwareCheckResult;
   close: () => Promise<void>;
 }
 
 /**
- * Loads config, runs the hardware compatibility check, opens SQLite, starts the TTL reaper,
- * and binds the Hono HTTP server.
+ * Loads config, runs the hardware compatibility check, initializes the configured store
+ * (Supabase Postgres or local-test SQLite) and auth verifier, starts the 3-stage billing
+ * lifecycle worker, and binds the Hono HTTP server.
  */
 export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Promise<StartedServer> {
   const config = loadConfig(options.env);
@@ -46,18 +57,47 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
     throw new Error(`Unsupported hardware: ${hardwareCheck.message}`);
   }
 
-  const repo = createNodesRepository(config.databasePath);
-  let reaper: TtlReaper | null = null;
+  const cipher = createCipher(config.encryptionMasterKey);
+
+  let repo: NodesStore;
+  let localAuth: LocalAuthStore | undefined;
+  let userAuth: ReturnType<typeof createUserAuthMiddleware>;
+
+  if (config.authMode === 'supabase') {
+    if (!config.supabaseUrl || !config.supabaseAnonKey || !config.supabaseServiceRoleKey) {
+      throw new Error('Supabase configuration is required when AUTH_MODE=supabase');
+    }
+    repo = createSupabaseNodesRepository({
+      supabaseUrl: config.supabaseUrl,
+      serviceRoleKey: config.supabaseServiceRoleKey,
+      cipher,
+    });
+    userAuth = createUserAuthMiddleware(
+      createSupabaseTokenVerifier({
+        supabaseUrl: config.supabaseUrl,
+        supabaseAnonKey: config.supabaseAnonKey,
+      }),
+    );
+  } else {
+    const sqlite = createSqliteNodesRepository(config.databasePath, cipher);
+    repo = sqlite.repo;
+    localAuth = new LocalAuthStore(sqlite.db);
+    userAuth = createUserAuthMiddleware(createLocalTokenVerifier(localAuth));
+  }
+
+  let lifecycleWorker: LifecycleWorker | null = null;
 
   try {
     const docker = createDockerClient();
-    const provisioner = createNodeProvisionerService({ config, repo, docker });
-    reaper = createTtlReaper({
-      repo,
-      destroyNode: (nodeId) => provisioner.destroyNode(nodeId),
-      intervalMs: DEFAULT_REAPER_INTERVAL_MS,
+    const provisioner = createNodeProvisionerService({ config, repo, docker, cipher });
+    lifecycleWorker = createLifecycleWorker({
+      store: repo,
+      suspendNode: (nodeId, opts) => provisioner.suspendNode(nodeId, opts),
+      deleteNode: (nodeId) => provisioner.deleteNode(nodeId),
+      suspendedGraceDays: config.suspendedGraceDays,
+      intervalMs: DEFAULT_LIFECYCLE_INTERVAL_MS,
     });
-    reaper.start();
+    lifecycleWorker.start();
 
     const staticDir = config.staticDir ? resolve(config.staticDir) : undefined;
     if (staticDir && !existsSync(staticDir)) {
@@ -68,6 +108,8 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       config,
       repo,
       provisioner,
+      userAuth,
+      localAuth,
       hardwareCheck,
       staticDir,
       trustProxy: config.trustProxy,
@@ -93,8 +135,9 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
 
     console.info(
       `[noid-cloud] Control plane listening on http://${config.host}:${config.port} ` +
-        `(db=${config.databasePath}, mock=${config.parano1dMock}, maxNodes=${config.maxConcurrentNodes}, ` +
-        `trustProxy=${config.trustProxy}, staticDir=${staticDir && existsSync(staticDir) ? staticDir : 'disabled'})`,
+        `(authMode=${config.authMode}, mock=${config.parano1dMock}, maxNodes=${config.maxConcurrentNodes}, ` +
+        `graceDays=${config.suspendedGraceDays}, trustProxy=${config.trustProxy}, ` +
+        `staticDir=${staticDir && existsSync(staticDir) ? staticDir : 'disabled'})`,
     );
 
     let closed = false;
@@ -103,7 +146,7 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
         return;
       }
       closed = true;
-      reaper?.stop();
+      lifecycleWorker?.stop();
       await new Promise<void>((resolveClose, rejectClose) => {
         server.close((err) => {
           if (err) {
@@ -116,9 +159,9 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       repo.close();
     };
 
-    return { config, repo, reaper, hardwareCheck, close };
+    return { config, repo, lifecycleWorker, hardwareCheck, close };
   } catch (err) {
-    reaper?.stop();
+    lifecycleWorker?.stop();
     repo.close();
     throw err;
   }

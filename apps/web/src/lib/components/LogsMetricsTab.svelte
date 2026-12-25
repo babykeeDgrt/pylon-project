@@ -2,22 +2,28 @@
 	import { untrack } from 'svelte';
 	import type { NodeLogsResponse, NodeStatusResponse } from '@noid-cloud/shared';
 	import { ApiError, fetchNodeLogs } from '$lib/api';
-	import { formatMetric, formatTimestamp, type ActiveNodeSession } from '$lib/format';
+	import { formatMetric, formatTimestamp, type ActiveNodeContext } from '$lib/format';
 	import Icon from './Icon.svelte';
 
 	const TAIL_OPTIONS = [50, 100, 200] as const;
 
 	let {
-		session,
+		node,
+		accessToken,
 		nodeStatus,
+		isSuspended,
 		nodeGone,
 		isActive,
+		onUnauthorized,
 		onAnnounce
 	}: {
-		session: ActiveNodeSession;
+		node: ActiveNodeContext;
+		accessToken: string;
 		nodeStatus: NodeStatusResponse | null;
+		isSuspended: boolean;
 		nodeGone: boolean;
 		isActive: boolean;
+		onUnauthorized: () => void;
 		onAnnounce: (message: string) => void;
 	} = $props();
 
@@ -25,24 +31,28 @@
 	let logsData = $state<NodeLogsResponse | null>(null);
 	let loading = $state(false);
 	let logsError = $state<string | null>(null);
-	let loadedOnce = false;
+	let loadedOnce = $state(false);
 
 	let metrics = $derived(nodeStatus?.metrics);
 
 	async function loadLogs(signal?: AbortSignal) {
-		if (nodeGone) return;
+		if (nodeGone || isSuspended) return;
 		loading = true;
 		logsError = null;
 		try {
-			const res = await fetchNodeLogs(session.nodeId, session.token, tail, { signal });
+			const res = await fetchNodeLogs(node.nodeId, accessToken, tail, { signal });
 			logsData = res;
 			loadedOnce = true;
 			onAnnounce(`Loaded ${res.lines.length} log lines.`);
 		} catch (err) {
 			if (err instanceof DOMException && err.name === 'AbortError') return;
+			if (err instanceof ApiError && err.status === 401) {
+				onUnauthorized();
+				return;
+			}
 			if (err instanceof ApiError && err.status === 503) {
 				logsError =
-					err.serverMessage ?? 'Container logs are temporarily unavailable (HTTP 503).';
+					err.serverMessage ?? 'Container logs are temporarily unavailable while the node is stopped.';
 			} else {
 				logsError = err instanceof ApiError ? err.message : 'Unable to fetch container logs.';
 			}
@@ -52,8 +62,13 @@
 		}
 	}
 
-	// Auto-load logs when the tab is opened for the first time
+	// Auto-load logs when the tab is opened while active (and retry after reactivation from suspended)
 	$effect(() => {
+		if (isSuspended) {
+			loadedOnce = false;
+			logsError = null;
+			return;
+		}
 		if (!isActive || loadedOnce || nodeGone) return;
 		const controller = new AbortController();
 		let completed = false;
@@ -70,7 +85,7 @@
 	});
 
 	function handleTailChange() {
-		if (isActive && !nodeGone) {
+		if (isActive && !nodeGone && !isSuspended) {
 			loadLogs();
 		}
 	}
@@ -131,7 +146,7 @@
 		<div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 			<div class="flex flex-wrap items-center gap-2.5">
 				<h2 id="logs-heading" class="text-base font-semibold text-zinc-100">Container Logs</h2>
-				{#if logsData?.truncated}
+				{#if logsData?.truncated && !isSuspended}
 					<span
 						data-testid="logs-truncated-badge"
 						class="rounded-full border border-amber-500/40 bg-amber-950/50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-200"
@@ -148,7 +163,7 @@
 					data-testid="logs-tail-select"
 					bind:value={tail}
 					onchange={handleTailChange}
-					disabled={loading || nodeGone}
+					disabled={loading || nodeGone || isSuspended}
 					class="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 disabled:opacity-50"
 				>
 					{#each TAIL_OPTIONS as option (option)}
@@ -159,7 +174,7 @@
 				<button
 					type="button"
 					data-testid="logs-refresh-button"
-					disabled={loading || nodeGone}
+					disabled={loading || nodeGone || isSuspended}
 					onclick={() => loadLogs()}
 					class="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:border-zinc-500 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
 				>
@@ -169,35 +184,46 @@
 			</div>
 		</div>
 
-		{#if logsError}
+		{#if isSuspended}
 			<div
-				data-testid="logs-error"
-				role="alert"
-				class="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-950/40 p-3.5 text-xs text-rose-200"
+				data-testid="logs-suspended-notice"
+				role="note"
+				class="flex items-center justify-center gap-2.5 rounded-lg border border-dashed border-amber-500/40 bg-amber-950/20 px-4 py-10 text-center text-xs text-amber-200"
 			>
-				<Icon name="warning" class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-				<span>{logsError}</span>
+				<Icon name="lock" class="h-4 w-4 shrink-0 text-amber-400" />
+				<span>Node is stopped while suspended — logs resume when reactivated.</span>
 			</div>
-		{/if}
+		{:else}
+			{#if logsError}
+				<div
+					data-testid="logs-error"
+					role="alert"
+					class="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-950/40 p-3.5 text-xs text-rose-200"
+				>
+					<Icon name="warning" class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+					<span>{logsError}</span>
+				</div>
+			{/if}
 
-		{#if loading && !logsData}
-			<div
-				class="flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-12 text-xs text-zinc-400"
-			>
-				<Icon name="spinner" class="h-4 w-4" />
-				<span>Loading container logs…</span>
-			</div>
-		{:else if logsData && logsData.lines.length > 0}
-			<pre
-				data-testid="logs-output"
-				class="max-h-[28rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 font-mono text-xs leading-relaxed text-zinc-200"><code>{logsData.lines.join('\n')}</code></pre>
-		{:else if !logsError}
-			<div
-				data-testid="logs-empty"
-				class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 px-4 py-10 text-center text-xs text-zinc-400"
-			>
-				No container log lines returned yet.
-			</div>
+			{#if loading && !logsData}
+				<div
+					class="flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-12 text-xs text-zinc-400"
+				>
+					<Icon name="spinner" class="h-4 w-4" />
+					<span>Loading container logs…</span>
+				</div>
+			{:else if logsData && logsData.lines.length > 0}
+				<pre
+					data-testid="logs-output"
+					class="max-h-[28rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 font-mono text-xs leading-relaxed text-zinc-200"><code>{logsData.lines.join('\n')}</code></pre>
+			{:else if !logsError}
+				<div
+					data-testid="logs-empty"
+					class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 px-4 py-10 text-center text-xs text-zinc-400"
+				>
+					No container log lines returned yet.
+				</div>
+			{/if}
 		{/if}
 	</section>
 </div>

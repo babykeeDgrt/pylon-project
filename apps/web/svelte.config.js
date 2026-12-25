@@ -6,11 +6,14 @@ const config = {
 	preprocess: vitePreprocess(),
 	kit: {
 		adapter: adapter({
-			fallback: '404.html',
+			fallback: 'index.html',
 			pages: 'build',
 			assets: 'build',
 			strict: false
-		})
+		}),
+		prerender: {
+			entries: ['/', '/login', '/register']
+		}
 	}
 };
 

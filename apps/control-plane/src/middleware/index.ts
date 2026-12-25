@@ -19,3 +19,13 @@ export {
   type CorsDecision,
   type CorsPolicy,
 } from './cors.js';
+
+export {
+  createAdminAuthMiddleware,
+  createLocalTokenVerifier,
+  createSupabaseTokenVerifier,
+  createUserAuthMiddleware,
+  type AuthVariables,
+  type SupabaseTokenVerifierOptions,
+  type UserTokenVerifier,
+} from './auth.js';

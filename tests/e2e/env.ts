@@ -18,6 +18,12 @@ export const E2E_DISALLOWED_ORIGIN = 'https://evil.example.test';
 export const E2E_ALLOWED_ORIGINS = `${E2E_BASE_URL},${E2E_ALLOWED_CLAUSE_ORIGIN}`;
 export const E2E_DOCKER_NETWORK = process.env.E2E_DOCKER_NETWORK ?? 'noid-cloud-e2e-net';
 export const E2E_MAX_CONCURRENT_NODES = 5;
+export const E2E_SUSPENDED_GRACE_DAYS = 7;
+export const E2E_PAID_PERIOD_DAYS = 30;
+/** Deterministic test-only credentials for local-test E2E runs. */
+export const E2E_ENCRYPTION_MASTER_KEY = Buffer.alloc(32, 7).toString('base64');
+export const E2E_ADMIN_API_KEY = 'e2e-test-admin-key-01-naas';
+export const E2E_MOCK_IMAGE = process.env.PARANO1D_MOCK_IMAGE ?? 'noid-cloud/parano1d-node:mock';
 
 export const E2E_STATE_FILE = path.join(
   process.env.TMPDIR ?? '/tmp',

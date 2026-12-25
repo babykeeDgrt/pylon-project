@@ -1,78 +1,123 @@
-import type { NodesRepository } from '../db/nodes-repository.js';
+import type { NodesStore } from '../db/types.js';
 
-export const DEFAULT_REAPER_INTERVAL_MS = 5 * 60 * 1000;
+export const DEFAULT_LIFECYCLE_INTERVAL_MS = 60_000;
+const DAY_MS = 86_400_000;
 
-export interface TtlReaperLogger {
+export interface LifecycleWorkerLogger {
   info?: (message: string, meta?: Record<string, unknown>) => void;
   error?: (message: string, meta?: Record<string, unknown>) => void;
 }
 
-export interface TtlReaperOptions {
-  repo: Pick<NodesRepository, 'listExpired'>;
-  destroyNode: (nodeId: string) => Promise<boolean | void>;
+export interface LifecycleWorkerOptions {
+  store: Pick<NodesStore, 'listDueForSuspension' | 'listDueForDeletion'>;
+  suspendNode: (nodeId: string, options?: { reason?: string }) => Promise<unknown>;
+  deleteNode: (nodeId: string) => Promise<boolean | void>;
+  suspendedGraceDays: number;
   intervalMs?: number;
   now?: () => Date;
-  logger?: TtlReaperLogger;
+  logger?: LifecycleWorkerLogger;
 }
 
-export interface TtlReaperResult {
-  scanned: number;
-  reaped: number;
-  failed: number;
-  errors: Array<{ nodeId: string; error: string }>;
+export interface LifecycleWorkerResult {
+  suspendScanned: number;
+  suspended: number;
+  suspendFailed: number;
+  deleteScanned: number;
+  deleted: number;
+  deleteFailed: number;
+  errors: Array<{ stage: 'suspend' | 'delete'; nodeId: string; error: string }>;
 }
 
-export interface TtlReaper {
-  runOnce(): Promise<TtlReaperResult>;
+export interface LifecycleWorker {
+  runOnce(): Promise<LifecycleWorkerResult>;
   start(): void;
   stop(): void;
   readonly isRunning: boolean;
 }
 
 /**
- * Periodically scans for expired non-destroyed nodes and destroys them sequentially,
- * isolating per-node errors so one failing container never stalls the reaper.
- * The underlying interval timer calls `unref()` so it never blocks graceful shutdown.
+ * Billing-driven 3-stage node lifecycle worker:
+ * - Stage 1: Suspends `active` nodes past `paidUntil` (stopping containers and sealing keys).
+ * - Stage 2: Permanently deletes `suspended` nodes past the `suspendedGraceDays` retention window.
+ *
+ * Isolates per-node errors so one failing container never stalls the rest of the sweep.
+ * Calls `unref()` on the interval timer so it never blocks graceful shutdown.
  */
-export function createTtlReaper(options: TtlReaperOptions): TtlReaper {
-  const intervalMs = options.intervalMs ?? DEFAULT_REAPER_INTERVAL_MS;
+export function createLifecycleWorker(options: LifecycleWorkerOptions): LifecycleWorker {
+  const intervalMs = options.intervalMs ?? DEFAULT_LIFECYCLE_INTERVAL_MS;
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
-    throw new RangeError(`TTL reaper intervalMs must be positive (got ${intervalMs})`);
+    throw new RangeError(`Lifecycle worker intervalMs must be positive (got ${intervalMs})`);
+  }
+  if (!Number.isFinite(options.suspendedGraceDays) || options.suspendedGraceDays < 0) {
+    throw new RangeError(
+      `Lifecycle worker suspendedGraceDays must be non-negative (got ${options.suspendedGraceDays})`,
+    );
   }
   const now = options.now ?? (() => new Date());
   const logger = options.logger;
 
   let timer: NodeJS.Timeout | null = null;
-  let inFlight: Promise<TtlReaperResult> | null = null;
+  let inFlight: Promise<LifecycleWorkerResult> | null = null;
 
-  const sweep = async (): Promise<TtlReaperResult> => {
-    const expired = options.repo.listExpired(now().toISOString());
-    const result: TtlReaperResult = {
-      scanned: expired.length,
-      reaped: 0,
-      failed: 0,
+  const sweep = async (): Promise<LifecycleWorkerResult> => {
+    const nowDate = now();
+    const nowIso = nowDate.toISOString();
+    const graceCutoffIso = new Date(nowDate.getTime() - options.suspendedGraceDays * DAY_MS).toISOString();
+
+    const result: LifecycleWorkerResult = {
+      suspendScanned: 0,
+      suspended: 0,
+      suspendFailed: 0,
+      deleteScanned: 0,
+      deleted: 0,
+      deleteFailed: 0,
       errors: [],
     };
 
-    for (const node of expired) {
+    const dueSuspend = await options.store.listDueForSuspension(nowIso);
+    result.suspendScanned = dueSuspend.length;
+
+    for (const node of dueSuspend) {
       try {
-        const removed = await options.destroyNode(node.id);
+        await options.suspendNode(node.id, { reason: 'paid_period_expired' });
+        result.suspended += 1;
+        logger?.info?.('Suspended expired node', { nodeId: node.id, paidUntil: node.paidUntil });
+      } catch (err) {
+        result.suspendFailed += 1;
+        const message = err instanceof Error ? err.message : String(err);
+        result.errors.push({ stage: 'suspend', nodeId: node.id, error: message });
+        logger?.error?.('Failed to suspend expired node', { nodeId: node.id, error: message });
+      }
+    }
+
+    const dueDelete = await options.store.listDueForDeletion(graceCutoffIso);
+    result.deleteScanned = dueDelete.length;
+
+    for (const node of dueDelete) {
+      try {
+        const removed = await options.deleteNode(node.id);
         if (removed !== false) {
-          result.reaped += 1;
-          logger?.info?.('Reaped expired node', { nodeId: node.id, expiresAt: node.expiresAt });
+          result.deleted += 1;
+          logger?.info?.('Deleted node past suspension grace window', {
+            nodeId: node.id,
+            suspendedAt: node.suspendedAt,
+          });
         }
       } catch (err) {
-        result.failed += 1;
+        result.deleteFailed += 1;
         const message = err instanceof Error ? err.message : String(err);
-        result.errors.push({ nodeId: node.id, error: message });
-        logger?.error?.('Failed to reap expired node', { nodeId: node.id, error: message });
+        result.errors.push({ stage: 'delete', nodeId: node.id, error: message });
+        logger?.error?.('Failed to delete node past grace window', {
+          nodeId: node.id,
+          error: message,
+        });
       }
     }
 
     return result;
   };
 
-  const runOnce = (): Promise<TtlReaperResult> => {
+  const runOnce = (): Promise<LifecycleWorkerResult> => {
     if (inFlight !== null) {
       return inFlight;
     }
@@ -89,7 +134,7 @@ export function createTtlReaper(options: TtlReaperOptions): TtlReaper {
     timer = setInterval(() => {
       void runOnce().catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
-        logger?.error?.('TTL reaper sweep failed unexpectedly', { error: message });
+        logger?.error?.('Lifecycle worker sweep failed unexpectedly', { error: message });
       });
     }, intervalMs);
     timer.unref();

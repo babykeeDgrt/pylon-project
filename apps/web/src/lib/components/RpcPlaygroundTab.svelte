@@ -4,18 +4,20 @@
 	import {
 		RPC_PLAYGROUND_PRESETS,
 		formatJsonLossless,
-		type ActiveNodeSession
+		type ActiveNodeContext
 	} from '$lib/format';
 	import Icon from './Icon.svelte';
 
 	let {
-		session,
+		node,
 		absoluteRpcUrl,
+		isSuspended,
 		nodeGone,
 		onAnnounce
 	}: {
-		session: ActiveNodeSession;
+		node: ActiveNodeContext;
 		absoluteRpcUrl: string;
+		isSuspended: boolean;
 		nodeGone: boolean;
 		onAnnounce: (message: string) => void;
 	} = $props();
@@ -30,6 +32,11 @@
 	let viewMode = $state<'pretty' | 'raw'>('pretty');
 	let responseCopied = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+	let hasRpcToken = $derived(node.rpcToken !== null && node.rpcToken.length > 0);
+	let canSend = $derived(
+		!sending && !nodeGone && !isSuspended && hasRpcToken && requestBody.trim().length > 0
+	);
 
 	let activePreset = $derived(
 		RPC_PLAYGROUND_PRESETS.find((preset) => preset.id === selectedPresetId) ?? null
@@ -79,10 +86,11 @@
 	}
 
 	async function handleSend() {
+		if (!canSend || !node.rpcToken) return;
 		sending = true;
 		sendError = null;
 		try {
-			const res = await sendNodeRpc(absoluteRpcUrl, session.token, requestBody);
+			const res = await sendNodeRpc(absoluteRpcUrl, node.rpcToken, requestBody);
 			result = res;
 			onAnnounce(`RPC response HTTP ${res.status} in ${res.durationMs} milliseconds.`);
 		} catch (err) {
@@ -123,6 +131,34 @@
 				</p>
 			</div>
 		</div>
+
+		{#if isSuspended}
+			<div
+				data-testid="playground-suspended-note"
+				role="note"
+				class="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-950/35 p-3.5 text-xs leading-relaxed text-amber-100"
+			>
+				<Icon name="lock" class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+				<p>
+					RPC gateway returns <code class="font-mono text-amber-200">402 Payment Required</code>
+					while this node is suspended. Reactivate your node in Billing &amp; Settings to send RPC
+					requests.
+				</p>
+			</div>
+		{:else if !hasRpcToken}
+			<div
+				data-testid="playground-missing-token-note"
+				role="note"
+				class="flex items-start gap-2.5 rounded-lg border border-sky-500/35 bg-sky-950/30 p-3.5 text-xs leading-relaxed text-sky-100"
+			>
+				<Icon name="key" class="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+				<p>
+					No plaintext RPC bearer token is stored in this browser tab. Open
+					<strong class="font-semibold text-sky-200">Overview &amp; Connect</strong> and rotate
+					your token to issue a session token for testing RPC requests here.
+				</p>
+			</div>
+		{/if}
 
 		<!-- Presets -->
 		<div class="space-y-2">
@@ -186,12 +222,13 @@
 
 		<div class="flex flex-wrap items-center justify-between gap-3">
 			<p class="text-xs text-zinc-400">
-				Single object or batch array (up to 20 calls). Authenticated via your active bearer token.
+				Single object or batch array (up to 20 calls). Authenticated via your per-node RPC bearer
+				token.
 			</p>
 			<button
 				type="button"
 				data-testid="rpc-send-button"
-				disabled={sending || nodeGone || requestBody.trim().length === 0}
+				disabled={!canSend}
 				onclick={handleSend}
 				class="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-400/50 bg-emerald-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:border-zinc-700 disabled:bg-zinc-800 disabled:text-zinc-400"
 			>
@@ -285,7 +322,8 @@
 			<div
 				class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 px-4 py-10 text-center text-xs text-zinc-400"
 			>
-				Select a preset or edit the JSON-RPC payload above, then click <strong class="font-medium text-zinc-200">Send Request</strong>.
+				Select a preset or edit the JSON-RPC payload above, then click
+				<strong class="font-medium text-zinc-200">Send Request</strong>.
 			</div>
 		{/if}
 	</section>

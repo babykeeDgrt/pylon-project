@@ -1,21 +1,27 @@
 import {
+  AUTH_MODES,
   BLOCKED_RPC_METHODS,
   DEFAULT_NODE_TTL_HOURS,
   MAX_NODE_TTL_HOURS,
   MAX_RPC_BATCH_SIZE,
   MAX_U64,
   MIN_NODE_TTL_HOURS,
+  type AuthMode,
   type BlockedRpcMethod,
 } from './constants.js';
 import {
+  NODE_PLANS,
   NODE_STATUSES,
   type JsonRpcId,
   type JsonRpcRequest,
+  type NodePlan,
   type NodeStatus,
   type RpcErrorResponse,
 } from './types.js';
 
 const NODE_STATUS_SET: ReadonlySet<string> = new Set<string>(NODE_STATUSES);
+const NODE_PLAN_SET: ReadonlySet<string> = new Set<string>(NODE_PLANS);
+const AUTH_MODE_SET: ReadonlySet<string> = new Set<string>(AUTH_MODES);
 const U64_DECIMAL_RE = /^(?:0|[1-9][0-9]*)$/;
 
 /**
@@ -35,6 +41,14 @@ export function isBlockedRpcMethod(method: unknown): method is BlockedRpcMethod 
 
 export function isNodeStatus(value: unknown): value is NodeStatus {
   return typeof value === 'string' && NODE_STATUS_SET.has(value);
+}
+
+export function isNodePlan(value: unknown): value is NodePlan {
+  return typeof value === 'string' && NODE_PLAN_SET.has(value);
+}
+
+export function isAuthMode(value: unknown): value is AuthMode {
+  return typeof value === 'string' && AUTH_MODE_SET.has(value);
 }
 
 export type ValidateTtlResult =

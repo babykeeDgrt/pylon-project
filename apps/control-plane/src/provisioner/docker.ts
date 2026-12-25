@@ -3,7 +3,7 @@ import { isValidU64String, toSafeU64String } from '@noid-cloud/shared';
 
 /**
  * Contract/receipt state paths archived by default backups.
- * Strictly excludes sensitive key material (`wallet.key`, `p2p_identity.key`).
+ * Strictly excludes sensitive key material (`wallet.key`, `p2p_identity.key`, and `.enc` envelopes).
  */
 export const BACKUP_STATE_PATHS = [
   'wallet.receipts',
@@ -27,22 +27,49 @@ export const BACKUP_FULL_EXCLUDES = [
 const LIST_EXISTING_STATE_PATHS_SCRIPT =
   'cd /data || exit 1; for p in "$@"; do if [ -e "$p" ]; then printf "%s\\n" "$p"; fi; done';
 
-const STREAM_EXISTING_STATE_TAR_SCRIPT = [
-  'cd /data || exit 1',
-  'n=$#',
-  'i=0',
-  'while [ "$i" -lt "$n" ]; do',
-  '  p=$1',
-  '  shift',
-  '  if [ -e "$p" ]; then set -- "$@" "$p"; fi',
-  '  i=$((i + 1))',
-  'done',
-  'if [ "$#" -eq 0 ]; then exec tar -czf - -T /dev/null; fi',
-  'exec tar -C /data -czf - -- "$@"',
+function buildStreamExistingStateTarScript(uncompressed: boolean): string {
+  const tarFlags = uncompressed ? '-cf' : '-czf';
+  return [
+    'cd /data || exit 1',
+    'n=$#',
+    'i=0',
+    'while [ "$i" -lt "$n" ]; do',
+    '  p=$1',
+    '  shift',
+    '  if [ -e "$p" ]; then set -- "$@" "$p"; fi',
+    '  i=$((i + 1))',
+    'done',
+    `if [ "$#" -eq 0 ]; then exec tar ${tarFlags} - -T /dev/null; fi`,
+    `exec tar -C /data ${tarFlags} - -- "$@"`,
+  ].join('\n');
+}
+
+const STREAM_EXISTING_STATE_TAR_SCRIPT = buildStreamExistingStateTarScript(false);
+const STREAM_EXISTING_STATE_TAR_UNCOMPRESSED_SCRIPT = buildStreamExistingStateTarScript(true);
+
+const VOLUME_FILE_MISSING_EXIT_CODE = 44;
+
+const READ_VOLUME_FILE_SCRIPT = `if [ -f "/data/$1" ]; then exec cat -- "/data/$1"; else exit ${VOLUME_FILE_MISSING_EXIT_CODE}; fi`;
+
+const WRITE_VOLUME_FILE_SCRIPT =
+  'umask 077 && tmp="/data/$1.tmp" && if cat > "$tmp"; then mv -f -- "$tmp" "/data/$1"; else rm -f -- "$tmp"; exit 1; fi';
+
+const SECURE_REMOVE_VOLUME_FILE_SCRIPT = [
+  'target="/data/$1"',
+  'if [ ! -e "$target" ]; then exit 0; fi',
+  'if command -v shred >/dev/null 2>&1; then',
+  '  exec shred -u -n 1 -- "$target"',
+  'fi',
+  'size=$(wc -c < "$target" | tr -d " ")',
+  'if [ -n "$size" ] && [ "$size" -gt 0 ] 2>/dev/null; then',
+  '  dd if=/dev/zero of="$target" bs=1 count="$size" conv=notrunc >/dev/null 2>&1 || true',
+  'fi',
+  'exec rm -f -- "$target"',
 ].join('\n');
 
 const SAFE_DOCKER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
+const SAFE_VOLUME_FILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_ENV_VALUE_RE = /^[^\x00-\x1f\x7f]+$/;
 export const SAFE_RESOURCE_LIMIT_RE = /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/;
 export const DEFAULT_NODE_MEMORY_LIMIT = '2g';
@@ -68,6 +95,17 @@ export interface DockerExecResult {
   stderr: string;
 }
 
+export interface DockerExecBufferOptions {
+  stdin?: Buffer;
+  timeoutMs?: number;
+  maxBuffer?: number;
+}
+
+export interface DockerExecBufferResult {
+  stdout: Buffer;
+  stderr: Buffer;
+}
+
 export interface DockerSpawnResult {
   stream: ReadableStream<Uint8Array>;
   done: Promise<void>;
@@ -80,6 +118,10 @@ export interface DockerSpawnResult {
  */
 export interface DockerRunner {
   exec(args: readonly string[], options?: DockerExecOptions): Promise<DockerExecResult>;
+  execBuffer?(
+    args: readonly string[],
+    options?: DockerExecBufferOptions,
+  ): Promise<DockerExecBufferResult>;
   spawn(args: readonly string[]): DockerSpawnResult;
 }
 
@@ -125,6 +167,22 @@ export function assertSafeDockerImage(value: string): string {
   return value;
 }
 
+/**
+ * Validates that a volume file target is a bare safe filename with no slashes or `..` segments.
+ */
+export function assertSafeVolumeFileName(value: string): string {
+  if (
+    typeof value !== 'string' ||
+    !SAFE_VOLUME_FILE_RE.test(value) ||
+    value.includes('..') ||
+    value.includes('/') ||
+    value.includes('\\')
+  ) {
+    throw new Error(`Invalid volume file name: "${String(value)}"`);
+  }
+  return value;
+}
+
 export function formatNodeContainerName(nodeId: string): string {
   return assertSafeDockerName(`parano1d-${nodeId}`, 'container name');
 }
@@ -159,6 +217,17 @@ function isAlreadyExistsError(err: unknown): boolean {
   return text.includes('already exists');
 }
 
+function isVolumeFileMissingError(err: unknown): boolean {
+  if (typeof err === 'object' && err !== null) {
+    const exitCode = (err as { exitCode?: unknown }).exitCode;
+    if (exitCode === VOLUME_FILE_MISSING_EXIT_CODE) {
+      return true;
+    }
+  }
+  const text = getErrorText(err).toLowerCase();
+  return text.includes(`exited with code ${VOLUME_FILE_MISSING_EXIT_CODE}`);
+}
+
 /**
  * Production Docker CLI runner using `execFile`/`spawn` with `shell: false`.
  */
@@ -188,6 +257,121 @@ export const defaultDockerRunner: DockerRunner = {
           resolve({ stdout, stderr });
         },
       );
+    });
+  },
+
+  execBuffer(
+    args: readonly string[],
+    options?: DockerExecBufferOptions,
+  ): Promise<DockerExecBufferResult> {
+    return new Promise((resolve, reject) => {
+      const hasStdin = options?.stdin !== undefined;
+      const timeoutMs = options?.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+      const maxBuffer = options?.maxBuffer ?? DEFAULT_MAX_BUFFER_BYTES;
+      const maxStderrBytes = Math.min(maxBuffer, MAX_STDERR_BYTES);
+
+      const child = spawn('docker', [...args], {
+        shell: false,
+        stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let settled = false;
+      let killTimer: NodeJS.Timeout | undefined;
+
+      const terminate = (): void => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          return;
+        }
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        }, 2_000);
+        killTimer.unref();
+      };
+
+      const clearTimers = (): void => {
+        clearTimeout(timeoutTimer);
+        if (killTimer !== undefined) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+      };
+
+      const fail = (err: Error): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimers();
+        terminate();
+        reject(err);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        fail(new Error(`docker ${args[0] ?? ''} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timeoutTimer.unref();
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > maxBuffer) {
+          fail(new Error(`docker ${args[0] ?? ''} stdout exceeded maxBuffer (${maxBuffer} bytes)`));
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderrBytes >= maxStderrBytes) {
+          return;
+        }
+        const remaining = maxStderrBytes - stderrBytes;
+        const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+        stderrChunks.push(slice);
+        stderrBytes += slice.byteLength;
+      });
+
+      child.on('error', (err) => {
+        fail(new Error(`docker ${args[0] ?? ''} spawn error: ${err.message}`, { cause: err }));
+      });
+
+      child.on('close', (code, signal) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimers();
+
+        const stdout = Buffer.concat(stdoutChunks);
+        const stderr = Buffer.concat(stderrChunks);
+
+        if (code === 0) {
+          resolve({ stdout, stderr });
+          return;
+        }
+
+        const stderrText = stderr.toString('utf8').trim();
+        const detail = stderrText ? `: ${stderrText}` : '';
+        const signalNote = signal ? ` (signal ${signal})` : '';
+        const wrapped = new Error(
+          `docker ${args[0] ?? ''} exited with code ${code}${signalNote}${detail}`,
+        );
+        (wrapped as { stderr?: string; exitCode?: number | null }).stderr = stderr.toString('utf8');
+        (wrapped as { stderr?: string; exitCode?: number | null }).exitCode = code;
+        reject(wrapped);
+      });
+
+      if (hasStdin && child.stdin) {
+        // Ignore EPIPE when the child exits before consuming stdin.
+        child.stdin.on('error', () => {});
+        child.stdin.end(options.stdin);
+      }
     });
   },
 
@@ -478,7 +662,11 @@ function extractInternalIp(
     const networks = settings.Networks;
     if (typeof networks === 'object' && networks !== null && !Array.isArray(networks)) {
       const map = networks as Record<string, unknown>;
-      if (preferredNetwork && typeof map[preferredNetwork] === 'object' && map[preferredNetwork] !== null) {
+      if (
+        preferredNetwork &&
+        typeof map[preferredNetwork] === 'object' &&
+        map[preferredNetwork] !== null
+      ) {
         const ip = (map[preferredNetwork] as Record<string, unknown>).IPAddress;
         if (typeof ip === 'string' && ip.trim().length > 0) {
           return ip.trim();
@@ -501,14 +689,21 @@ function extractInternalIp(
 }
 
 /**
- * High-level, safe Docker client for managing ephemeral Parano1d node containers,
- * networks, volumes, streaming backups, and CLI status checks.
+ * High-level, safe Docker client for managing dedicated Parano1d node containers,
+ * networks, volumes, sealed key files, streaming backups, and CLI status checks.
  */
 export class DockerClient {
   private readonly runner: DockerRunner;
 
   constructor(runner: DockerRunner = defaultDockerRunner) {
     this.runner = runner;
+  }
+
+  private getExecBuffer(): NonNullable<DockerRunner['execBuffer']> {
+    if (!this.runner.execBuffer) {
+      throw new Error('DockerRunner does not implement execBuffer');
+    }
+    return this.runner.execBuffer.bind(this.runner);
   }
 
   /**
@@ -650,6 +845,23 @@ export class DockerClient {
     };
   }
 
+  async stopContainer(containerIdOrName: string): Promise<void> {
+    assertSafeDockerName(containerIdOrName, 'container identifier');
+    try {
+      await this.runner.exec(['stop', containerIdOrName]);
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async startContainer(containerIdOrName: string): Promise<void> {
+    assertSafeDockerName(containerIdOrName, 'container identifier');
+    await this.runner.exec(['start', containerIdOrName]);
+  }
+
   async removeContainer(containerIdOrName: string): Promise<void> {
     assertSafeDockerName(containerIdOrName, 'container identifier');
     try {
@@ -660,6 +872,114 @@ export class DockerClient {
       }
       throw err;
     }
+  }
+
+  /**
+   * Reads a single bare file from a stopped node volume using an isolated `--network none`
+   * helper container. Returns `null` if the file does not exist.
+   */
+  async readVolumeFile(
+    volumeName: string,
+    image: string,
+    fileName: string,
+  ): Promise<Buffer | null> {
+    assertSafeDockerName(volumeName, 'volume name');
+    assertSafeDockerImage(image);
+    assertSafeVolumeFileName(fileName);
+
+    const execBuffer = this.getExecBuffer();
+    try {
+      const { stdout } = await execBuffer(
+        [
+          'run',
+          '--rm',
+          '--network',
+          'none',
+          '-v',
+          `${volumeName}:/data`,
+          '--entrypoint',
+          'sh',
+          image,
+          '-c',
+          READ_VOLUME_FILE_SCRIPT,
+          '_',
+          fileName,
+        ],
+        { maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
+      );
+      return stdout;
+    } catch (err) {
+      if (isVolumeFileMissingError(err)) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Atomically writes a single bare file (`0600`) inside a node volume via stdin
+   * using an isolated `--network none` helper container. Secret contents never appear in argv or env.
+   */
+  async writeVolumeFile(
+    volumeName: string,
+    image: string,
+    fileName: string,
+    content: Buffer,
+  ): Promise<void> {
+    assertSafeDockerName(volumeName, 'volume name');
+    assertSafeDockerImage(image);
+    assertSafeVolumeFileName(fileName);
+
+    const execBuffer = this.getExecBuffer();
+    await execBuffer(
+      [
+        'run',
+        '--rm',
+        '-i',
+        '--network',
+        'none',
+        '-v',
+        `${volumeName}:/data`,
+        '--entrypoint',
+        'sh',
+        image,
+        '-c',
+        WRITE_VOLUME_FILE_SCRIPT,
+        '_',
+        fileName,
+      ],
+      { stdin: content, maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
+    );
+  }
+
+  /**
+   * Overwrites (via `shred -u -n 1` when available, otherwise zero-fill `dd`) and removes
+   * a bare file inside a node volume using an isolated `--network none` helper container.
+   */
+  async secureRemoveVolumeFile(
+    volumeName: string,
+    image: string,
+    fileName: string,
+  ): Promise<void> {
+    assertSafeDockerName(volumeName, 'volume name');
+    assertSafeDockerImage(image);
+    assertSafeVolumeFileName(fileName);
+
+    await this.runner.exec([
+      'run',
+      '--rm',
+      '--network',
+      'none',
+      '-v',
+      `${volumeName}:/data`,
+      '--entrypoint',
+      'sh',
+      image,
+      '-c',
+      SECURE_REMOVE_VOLUME_FILE_SCRIPT,
+      '_',
+      fileName,
+    ]);
   }
 
   /**
@@ -687,7 +1007,38 @@ export class DockerClient {
   }
 
   /**
-   * Streams a `.tar.gz` archive from `/data` inside the container.
+   * Returns true if at least one default backup state path exists inside a stopped node volume.
+   */
+  async volumeHasBackupState(volumeName: string, image: string): Promise<boolean> {
+    assertSafeDockerName(volumeName, 'volume name');
+    assertSafeDockerImage(image);
+
+    const { stdout } = await this.runner.exec(
+      [
+        'run',
+        '--rm',
+        '--network',
+        'none',
+        '-v',
+        `${volumeName}:/data`,
+        '--entrypoint',
+        'sh',
+        image,
+        '-c',
+        LIST_EXISTING_STATE_PATHS_SCRIPT,
+        '_',
+        ...BACKUP_STATE_PATHS,
+      ],
+      { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS },
+    );
+    return stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .some((line) => line.length > 0);
+  }
+
+  /**
+   * Streams a `.tar.gz` archive from `/data` inside a running container.
    * By default (`includeWallet === false`), checks inside the container which paths from
    * `BACKUP_STATE_PATHS` actually exist and archives only those (or emits a valid empty
    * gzipped tar when none exist), strictly excluding `wallet.key` and `p2p_identity.key`
@@ -715,6 +1066,58 @@ export class DockerClient {
           'sh',
           '-c',
           STREAM_EXISTING_STATE_TAR_SCRIPT,
+          '_',
+          ...BACKUP_STATE_PATHS,
+        ];
+    return this.runner.spawn(args);
+  }
+
+  /**
+   * Streams a tar archive (gzipped by default, or uncompressed when `uncompressed === true`
+   * so the control plane can decrypt sealed `.enc` entries in memory) from a stopped volume.
+   */
+  streamVolumeBackupTar(
+    volumeName: string,
+    image: string,
+    includeWallet: boolean,
+    uncompressed = false,
+  ): DockerSpawnResult {
+    assertSafeDockerName(volumeName, 'volume name');
+    assertSafeDockerImage(image);
+
+    const tarFlags = uncompressed ? '-cf' : '-czf';
+    const args = includeWallet
+      ? [
+          'run',
+          '--rm',
+          '--network',
+          'none',
+          '-v',
+          `${volumeName}:/data`,
+          '--entrypoint',
+          'tar',
+          image,
+          ...BACKUP_FULL_EXCLUDES.map((pattern) => `--exclude=${pattern}`),
+          '-C',
+          '/data',
+          tarFlags,
+          '-',
+          '.',
+        ]
+      : [
+          'run',
+          '--rm',
+          '--network',
+          'none',
+          '-v',
+          `${volumeName}:/data`,
+          '--entrypoint',
+          'sh',
+          image,
+          '-c',
+          uncompressed
+            ? STREAM_EXISTING_STATE_TAR_UNCOMPRESSED_SCRIPT
+            : STREAM_EXISTING_STATE_TAR_SCRIPT,
           '_',
           ...BACKUP_STATE_PATHS,
         ];

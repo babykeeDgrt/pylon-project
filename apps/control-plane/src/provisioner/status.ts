@@ -95,12 +95,30 @@ async function callInternalRpc(
   return obj.result;
 }
 
+function baseStatusResponse(
+  node: NodeRecord,
+  status: NodeStatusResponse['status'] = node.status,
+): NodeStatusResponse {
+  return {
+    status,
+    plan: node.plan,
+    blockHeight: null,
+    peers: null,
+    synced: false,
+    paidUntil: node.paidUntil,
+    suspendedAt: node.suspendedAt,
+    wallet: emptyWallet(),
+  };
+}
+
 /**
  * Polls container state via Docker inspect, then queries the tenant node's internal
  * RPC (`paranoid_getChainInfo`, `paranoid_getPeerCount`, `paranoid_getNodeStatus`,
  * `paranoid_walletStatus`) with no `Origin` or `Authorization` headers. Uses lossless
  * `u64` JSON parsing for `balance_micronoid` and falls back gracefully to
  * `docker.execCliStatus` / `docker.execCliWallet` for any missing fields.
+ *
+ * Skips Docker inspect and RPC immediately for `deleted` and `suspended` nodes.
  */
 export async function pollNodeStatus(
   node: NodeRecord,
@@ -108,56 +126,19 @@ export async function pollNodeStatus(
     Partial<Pick<DockerClient, 'execCliWallet'>>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<NodeStatusResponse> {
-  if (node.status === 'destroyed') {
-    return {
-      status: 'destroyed',
-      blockHeight: null,
-      peers: null,
-      synced: false,
-      expiresAt: node.expiresAt,
-      wallet: emptyWallet(),
-    };
-  }
-
-  if (!node.containerId) {
-    return {
-      status: node.status,
-      blockHeight: null,
-      peers: null,
-      synced: false,
-      expiresAt: node.expiresAt,
-      wallet: emptyWallet(),
-    };
+  if (node.status === 'deleted' || node.status === 'suspended' || !node.containerId) {
+    return baseStatusResponse(node);
   }
 
   let inspect: Awaited<ReturnType<DockerClient['inspectContainer']>>;
   try {
     inspect = await docker.inspectContainer(node.containerId);
   } catch {
-    return {
-      status: 'error',
-      blockHeight: null,
-      peers: null,
-      synced: false,
-      expiresAt: node.expiresAt,
-      wallet: emptyWallet(),
-    };
+    return baseStatusResponse(node);
   }
 
   if (!inspect.running) {
-    const mappedStatus =
-      node.status === 'provisioning' &&
-      (inspect.status === 'created' || inspect.status === 'restarting')
-        ? 'provisioning'
-        : 'error';
-    return {
-      status: mappedStatus,
-      blockHeight: null,
-      peers: null,
-      synced: false,
-      expiresAt: node.expiresAt,
-      wallet: emptyWallet(),
-    };
+    return baseStatusResponse(node);
   }
 
   let blockHeight: number | null = null;
@@ -248,11 +229,13 @@ export async function pollNodeStatus(
   }
 
   return {
-    status: 'running',
+    status: 'active',
+    plan: node.plan,
     blockHeight,
     peers,
     synced: synced ?? false,
-    expiresAt: node.expiresAt,
+    paidUntil: node.paidUntil,
+    suspendedAt: node.suspendedAt,
     wallet,
   };
 }

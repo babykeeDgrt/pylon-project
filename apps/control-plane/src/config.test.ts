@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_ALLOWED_ORIGINS, MAX_CONCURRENT_NODES } from '@noid-cloud/shared';
-import { loadConfig, parseAllowedOrigins } from './config.js';
+import {
+  DEFAULT_ALLOWED_ORIGINS,
+  DEFAULT_PAID_PERIOD_DAYS,
+  DEFAULT_SUSPENDED_GRACE_DAYS,
+  MAX_CONCURRENT_NODES,
+} from '@noid-cloud/shared';
+import { LOCAL_TEST_DEFAULT_KEY_HEX, loadConfig, parseAllowedOrigins } from './config.js';
+
+const VALID_HEX_KEY = 'ab'.repeat(32);
+const BASE_SUPABASE_ENV: NodeJS.ProcessEnv = {
+  AUTH_MODE: 'supabase',
+  SUPABASE_URL: 'https://proj.supabase.co///',
+  SUPABASE_ANON_KEY: 'anon-key',
+  SUPABASE_SERVICE_ROLE_KEY: 'service-role-key',
+  ENCRYPTION_MASTER_KEY: VALID_HEX_KEY,
+};
 
 describe('parseAllowedOrigins', () => {
   it('defaults to DEFAULT_ALLOWED_ORIGINS when undefined or empty', () => {
@@ -22,12 +36,59 @@ describe('parseAllowedOrigins', () => {
 });
 
 describe('loadConfig', () => {
-  it('returns expected defaults for empty env', () => {
-    const config = loadConfig({});
+  it('fails closed on empty env because AUTH_MODE defaults to supabase', () => {
+    expect(() => loadConfig({})).toThrow(/ENCRYPTION_MASTER_KEY/);
+  });
+
+  it('fails closed in supabase mode when any Supabase env var is missing', () => {
+    expect(() =>
+      loadConfig({
+        ...BASE_SUPABASE_ENV,
+        SUPABASE_URL: undefined,
+      }),
+    ).toThrow(/SUPABASE_URL/);
+    expect(() =>
+      loadConfig({
+        ...BASE_SUPABASE_ENV,
+        SUPABASE_ANON_KEY: '   ',
+      }),
+    ).toThrow(/SUPABASE_ANON_KEY/);
+    expect(() =>
+      loadConfig({
+        ...BASE_SUPABASE_ENV,
+        SUPABASE_SERVICE_ROLE_KEY: undefined,
+      }),
+    ).toThrow(/SUPABASE_SERVICE_ROLE_KEY/);
+    expect(() =>
+      loadConfig({
+        ...BASE_SUPABASE_ENV,
+        ENCRYPTION_MASTER_KEY: undefined,
+      }),
+    ).toThrow(/ENCRYPTION_MASTER_KEY/);
+  });
+
+  it('fails closed in production even when AUTH_MODE=local-test if ENCRYPTION_MASTER_KEY is missing', () => {
+    expect(() =>
+      loadConfig({
+        AUTH_MODE: 'local-test',
+        NODE_ENV: 'production',
+      }),
+    ).toThrow(/ENCRYPTION_MASTER_KEY/);
+  });
+
+  it('uses deterministic local-test key only when AUTH_MODE=local-test and not production', () => {
+    const config = loadConfig({ AUTH_MODE: 'local-test' });
     expect(config).toEqual({
       port: 8080,
       host: '0.0.0.0',
       databasePath: './data/noid-cloud.db',
+      authMode: 'local-test',
+      supabaseUrl: undefined,
+      supabaseAnonKey: undefined,
+      supabaseServiceRoleKey: undefined,
+      encryptionMasterKey: Buffer.from(LOCAL_TEST_DEFAULT_KEY_HEX, 'hex'),
+      suspendedGraceDays: DEFAULT_SUSPENDED_GRACE_DAYS,
+      paidPeriodDays: DEFAULT_PAID_PERIOD_DAYS,
       dockerNetwork: 'noid-cloud-net',
       parano1dImage: 'noid-cloud/parano1d-node:local',
       parano1dMockImage: 'noid-cloud/parano1d-node:mock',
@@ -50,11 +111,14 @@ describe('loadConfig', () => {
     });
   });
 
-  it('parses overrides accurately', () => {
+  it('parses supabase mode and all overrides accurately', () => {
     const config = loadConfig({
+      ...BASE_SUPABASE_ENV,
       PORT: '9090',
       HOST: '127.0.0.1',
       DATABASE_PATH: '/var/lib/noid/db.sqlite',
+      SUSPENDED_GRACE_DAYS: '14',
+      PAID_PERIOD_DAYS: '60',
       DOCKER_NETWORK: 'custom-net',
       PARANO1D_IMAGE: 'custom/node:v2',
       PARANO1D_MOCK_IMAGE: 'custom/mock:v2',
@@ -80,6 +144,13 @@ describe('loadConfig', () => {
       port: 9090,
       host: '127.0.0.1',
       databasePath: '/var/lib/noid/db.sqlite',
+      authMode: 'supabase',
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseAnonKey: 'anon-key',
+      supabaseServiceRoleKey: 'service-role-key',
+      encryptionMasterKey: Buffer.from(VALID_HEX_KEY, 'hex'),
+      suspendedGraceDays: 14,
+      paidPeriodDays: 60,
       dockerNetwork: 'custom-net',
       parano1dImage: 'custom/node:v2',
       parano1dMockImage: 'custom/mock:v2',
@@ -102,8 +173,33 @@ describe('loadConfig', () => {
     });
   });
 
+  it('parses base64 ENCRYPTION_MASTER_KEY and allows explicit key in local-test mode', () => {
+    const rawKey = Buffer.alloc(32, 7);
+    const config = loadConfig({
+      AUTH_MODE: 'local-test',
+      ENCRYPTION_MASTER_KEY: rawKey.toString('base64'),
+    });
+    expect(config.encryptionMasterKey.equals(rawKey)).toBe(true);
+  });
+
+  it('rejects invalid ENCRYPTION_MASTER_KEY even in local-test mode', () => {
+    expect(() =>
+      loadConfig({
+        AUTH_MODE: 'local-test',
+        ENCRYPTION_MASTER_KEY: 'too-short',
+      }),
+    ).toThrow(/Master encryption key/);
+    expect(() =>
+      loadConfig({
+        AUTH_MODE: 'local-test',
+        ENCRYPTION_MASTER_KEY: ` ${VALID_HEX_KEY} `,
+      }),
+    ).toThrow(/Master encryption key/);
+  });
+
   it('treats blank optional strings as undefined', () => {
     const config = loadConfig({
+      AUTH_MODE: 'local-test',
       ADMIN_API_KEY: '   ',
       PUBLIC_BASE_URL: '',
       STATIC_DIR: '  ',
@@ -115,16 +211,43 @@ describe('loadConfig', () => {
     expect(config.parano1dMock).toBe(false);
   });
 
-  it('rejects invalid integers, out-of-range values, and invalid booleans', () => {
-    expect(() => loadConfig({ PORT: '8080abc' })).toThrow(/PORT/);
-    expect(() => loadConfig({ PORT: '0' })).toThrow(/PORT/);
-    expect(() => loadConfig({ PORT: '70000' })).toThrow(/PORT/);
-    expect(() => loadConfig({ DEFAULT_NODE_TTL_HOURS: '73' })).toThrow(/DEFAULT_NODE_TTL_HOURS/);
-    expect(() => loadConfig({ DEFAULT_NODE_TTL_HOURS: '0' })).toThrow(/DEFAULT_NODE_TTL_HOURS/);
-    expect(() => loadConfig({ PARANO1D_MOCK: 'maybe' })).toThrow(/PARANO1D_MOCK/);
-    expect(() => loadConfig({ TRUST_PROXY: 'maybe' })).toThrow(/TRUST_PROXY/);
-    expect(() => loadConfig({ RPC_UPSTREAM_TIMEOUT_MS: '500' })).toThrow(/RPC_UPSTREAM_TIMEOUT_MS/);
-    expect(() => loadConfig({ NODE_MEMORY_LIMIT: '2gb' })).toThrow(/NODE_MEMORY_LIMIT/);
-    expect(() => loadConfig({ NODE_CPU_LIMIT: 'two' })).toThrow(/NODE_CPU_LIMIT/);
+  it('rejects invalid AUTH_MODE, integers, out-of-range values, and invalid booleans', () => {
+    expect(() => loadConfig({ AUTH_MODE: 'magic' })).toThrow(/AUTH_MODE/);
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PORT: '8080abc' })).toThrow(/PORT/);
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PORT: '0' })).toThrow(/PORT/);
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PORT: '70000' })).toThrow(/PORT/);
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', DEFAULT_NODE_TTL_HOURS: '73' })).toThrow(
+      /DEFAULT_NODE_TTL_HOURS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', DEFAULT_NODE_TTL_HOURS: '0' })).toThrow(
+      /DEFAULT_NODE_TTL_HOURS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', SUSPENDED_GRACE_DAYS: '0' })).toThrow(
+      /SUSPENDED_GRACE_DAYS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', SUSPENDED_GRACE_DAYS: '366' })).toThrow(
+      /SUSPENDED_GRACE_DAYS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PAID_PERIOD_DAYS: '0' })).toThrow(
+      /PAID_PERIOD_DAYS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PAID_PERIOD_DAYS: '3651' })).toThrow(
+      /PAID_PERIOD_DAYS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PARANO1D_MOCK: 'maybe' })).toThrow(
+      /PARANO1D_MOCK/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', TRUST_PROXY: 'maybe' })).toThrow(
+      /TRUST_PROXY/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', RPC_UPSTREAM_TIMEOUT_MS: '500' })).toThrow(
+      /RPC_UPSTREAM_TIMEOUT_MS/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', NODE_MEMORY_LIMIT: '2gb' })).toThrow(
+      /NODE_MEMORY_LIMIT/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', NODE_CPU_LIMIT: 'two' })).toThrow(
+      /NODE_CPU_LIMIT/,
+    );
   });
 });

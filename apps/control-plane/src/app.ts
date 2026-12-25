@@ -1,8 +1,14 @@
 import { existsSync } from 'node:fs';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import type { AppConfig } from './config.js';
-import type { NodesRepository } from './db/nodes-repository.js';
+import type { LocalAuthStore } from './db/local-auth.js';
+import type { NodesStore } from './db/types.js';
+import type { AuthVariables } from './middleware/auth.js';
 import { createCorsPolicy } from './middleware/cors.js';
+import { createAccountRoute } from './routes/account.js';
+import { createAdminRoute, type AdminRouteDeps } from './routes/admin.js';
+import { createAuthRoute } from './routes/auth.js';
+import { createConfigRoute } from './routes/config.js';
 import { createHealthRoute } from './routes/health.js';
 import { createNodesRoute, type NodesRouteDeps } from './routes/nodes.js';
 import { createRpcRoute, type RpcRouteDeps } from './routes/rpc.js';
@@ -11,13 +17,13 @@ import { createStaticRoute } from './static.js';
 
 export interface AppContext {
   config: AppConfig;
-  repo: NodesRepository;
+  repo: NodesStore;
   getHardwareCheck: () => HardwareCheckResult | null;
 }
 
 export interface AppDependencies {
   config: AppConfig;
-  repo: NodesRepository;
+  repo: NodesStore;
   getHardwareCheck?: () => HardwareCheckResult | null;
   hardwareCheck?: HardwareCheckResult | null;
   /** Extension hook for registering middleware and routes. */
@@ -26,8 +32,10 @@ export interface AppDependencies {
 
 export interface FullAppDependencies {
   config: AppConfig;
-  repo: NodesRepository;
-  provisioner: NodesRouteDeps['provisioner'];
+  repo: NodesStore;
+  provisioner: NodesRouteDeps['provisioner'] & AdminRouteDeps['provisioner'];
+  userAuth: MiddlewareHandler<{ Variables: AuthVariables }>;
+  localAuth?: LocalAuthStore;
   getHardwareCheck?: () => HardwareCheckResult | null;
   hardwareCheck?: HardwareCheckResult | null;
   fetchImpl?: typeof fetch;
@@ -77,8 +85,12 @@ export function createApp(deps: AppDependencies): Hono {
 /**
  * Creates the fully wired control-plane Hono application mounting:
  * - `GET /health`
- * - `/api/nodes*` lifecycle routes (with hardware-check gate on `POST /api/nodes`)
- * - `/rpc/:nodeId` authenticated CORS JSON-RPC gateway
+ * - `GET /api/config`
+ * - `/api/auth/*` (active only in `local-test` mode)
+ * - `GET /api/account`
+ * - `/api/nodes*` user-scoped lifecycle routes (with hardware-check gate on `POST /api/nodes`)
+ * - `/api/admin/*` operator lifecycle routes (protected by `ADMIN_API_KEY`)
+ * - `/rpc/:nodeId` authenticated CORS JSON-RPC gateway (returns `402` when suspended)
  * - Static SPA asset serving when `staticDir` is configured and exists
  * - JSON `404` fallback for unknown API/RPC routes (and any unmatched request)
  */
@@ -92,6 +104,26 @@ export function createFullApp(deps: FullAppDependencies): Hono {
     getHardwareCheck: deps.getHardwareCheck,
     hardwareCheck: deps.hardwareCheck,
     mountRoutes(app, ctx) {
+      app.route('/', createConfigRoute({ config: ctx.config }));
+
+      app.route(
+        '/',
+        createAuthRoute({
+          authMode: ctx.config.authMode,
+          localAuth: deps.localAuth,
+          allowedOrigins: ctx.config.allowedOrigins,
+        }),
+      );
+
+      app.route(
+        '/',
+        createAccountRoute({
+          config: ctx.config,
+          store: ctx.repo,
+          userAuth: deps.userAuth,
+        }),
+      );
+
       const nodesCorsPolicy = createCorsPolicy({
         allowedOrigins: ctx.config.allowedOrigins,
         allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
@@ -124,11 +156,20 @@ export function createFullApp(deps: FullAppDependencies): Hono {
           config: ctx.config,
           repo: ctx.repo,
           provisioner: deps.provisioner,
+          userAuth: deps.userAuth,
           now: deps.now,
           nodesRateLimiter: deps.nodesRateLimiter,
           createNodeRateLimiter: deps.createNodeRateLimiter,
           getClientIp: deps.getClientIp,
           trustProxy,
+        }),
+      );
+
+      app.route(
+        '/',
+        createAdminRoute({
+          config: ctx.config,
+          provisioner: deps.provisioner,
         }),
       );
 

@@ -100,7 +100,7 @@ function seedDataDir(dir) {
 
   for (const file of seedFiles) {
     const target = path.join(dir, file.relPath);
-    if (!fs.existsSync(target)) {
+    if (!fs.existsSync(target) && !fs.existsSync(`${target}.enc`)) {
       fs.writeFileSync(target, file.content, { encoding: 'utf8', mode: file.mode });
     }
   }

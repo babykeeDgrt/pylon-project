@@ -1,8 +1,11 @@
 import type {
+	AccountResponse,
 	CreateNodeRequest,
 	CreateNodeResponse,
 	HealthResponse,
+	LocalAuthResponse,
 	NodeLogsResponse,
+	NodePlan,
 	NodeStatusResponse,
 	RotateTokenResponse
 } from '@noid-cloud/shared';
@@ -50,18 +53,26 @@ async function readServerErrorMessage(response: Response): Promise<string | unde
 }
 
 /**
- * Formats a clear, actionable message for node-creation failures.
+ * Formats a clear, actionable message for dedicated node deployment failures.
  */
 export function mapCreateNodeError(status: number, serverMessage?: string): string {
 	switch (status) {
 		case 401:
 			return serverMessage
 				? `Unauthorized: ${serverMessage}`
-				: 'Admin API key is missing or invalid. Expand "Admin API Key" and provide a valid key.';
+				: 'Your session has expired. Please sign in again.';
+		case 402:
+			return serverMessage
+				? `Payment required: ${serverMessage}`
+				: 'Payment is required before deploying or reactivating a node.';
+		case 409:
+			return serverMessage
+				? `Node already exists: ${serverMessage}`
+				: 'This account already has an active or suspended node. Refreshing your console.';
 		case 429:
 			return serverMessage
 				? `Rate limit reached: ${serverMessage}`
-				: 'Too many launch requests right now. Wait a moment and try again.';
+				: 'Too many deployment requests right now. Wait a moment and try again.';
 		case 503:
 			return serverMessage
 				? `Service unavailable: ${serverMessage}`
@@ -69,11 +80,11 @@ export function mapCreateNodeError(status: number, serverMessage?: string): stri
 		case 400:
 			return serverMessage
 				? `Invalid request: ${serverMessage}`
-				: 'Invalid launch configuration. Check the TTL value and try again.';
+				: 'Invalid node deployment configuration. Try again.';
 		default:
 			return serverMessage
-				? `Launch failed (HTTP ${status}): ${serverMessage}`
-				: `Launch failed with HTTP ${status}.`;
+				? `Deployment failed (HTTP ${status}): ${serverMessage}`
+				: `Deployment failed with HTTP ${status}.`;
 	}
 }
 
@@ -91,6 +102,131 @@ export interface ApiRequestOptions {
 	apiBaseUrl?: string;
 	fetchImpl?: typeof fetch;
 	signal?: AbortSignal;
+}
+
+export async function localRegister(
+	email: string,
+	password: string,
+	options: ApiRequestOptions = {}
+): Promise<LocalAuthResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/auth/register', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: JSON.stringify({ email, password }),
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while creating account.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Account registration failed (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as LocalAuthResponse;
+}
+
+export async function localLogin(
+	email: string,
+	password: string,
+	options: ApiRequestOptions = {}
+): Promise<LocalAuthResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/auth/login', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: JSON.stringify({ email, password }),
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while signing in.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Sign-in failed (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as LocalAuthResponse;
+}
+
+export async function localLogout(
+	accessToken: string,
+	options: ApiRequestOptions = {}
+): Promise<void> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/auth/logout', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	try {
+		await doFetch(url, {
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				Accept: 'application/json'
+			},
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while signing out.');
+	}
+}
+
+export async function fetchAccount(
+	accessToken: string,
+	options: ApiRequestOptions = {}
+): Promise<AccountResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/account', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'GET',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				Accept: 'application/json'
+			},
+			cache: 'no-store',
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Unable to load account details (/api/account).');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Failed to load account (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as AccountResponse;
 }
 
 export async function fetchHealth(options: ApiRequestOptions = {}): Promise<HealthResponse> {
@@ -128,30 +264,32 @@ export async function fetchHealth(options: ApiRequestOptions = {}): Promise<Heal
 }
 
 export interface CreateNodeOptions extends ApiRequestOptions {
-	ttlHours?: number;
-	adminApiKey?: string;
+	plan?: NodePlan;
+	label?: string;
 }
 
-export async function createNode(options: CreateNodeOptions = {}): Promise<CreateNodeResponse> {
+export async function createNode(
+	accessToken: string,
+	options: CreateNodeOptions = {}
+): Promise<CreateNodeResponse> {
 	const doFetch = resolveFetch(options.fetchImpl);
 	const url = buildApiUrl('/api/nodes', options.apiBaseUrl ?? DEFAULT_API_BASE);
-	const headers: Record<string, string> = {
-		'Content-Type': 'application/json',
-		Accept: 'application/json'
+	const body: CreateNodeRequest = {
+		plan: options.plan ?? 'dedicated'
 	};
-	const trimmedKey = options.adminApiKey?.trim();
-	if (trimmedKey) {
-		headers.Authorization = `Bearer ${trimmedKey}`;
+	if (options.label?.trim()) {
+		body.label = options.label.trim();
 	}
-
-	const body: CreateNodeRequest =
-		options.ttlHours !== undefined ? { ttlHours: options.ttlHours } : {};
 
 	let response: Response;
 	try {
 		response = await doFetch(url, {
 			method: 'POST',
-			headers,
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
 			body: JSON.stringify(body),
 			signal: options.signal
 		});
@@ -159,7 +297,7 @@ export async function createNode(options: CreateNodeOptions = {}): Promise<Creat
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
 		throw new ApiError(
 			0,
-			'Network error while launching node. Confirm the 01 control plane is running and reachable.'
+			'Network error while deploying node. Confirm the 01 control plane is running and reachable.'
 		);
 	}
 
@@ -177,7 +315,7 @@ export async function createNode(options: CreateNodeOptions = {}): Promise<Creat
 
 export async function fetchNodeStatus(
 	nodeId: string,
-	token: string,
+	accessToken: string,
 	options: ApiRequestOptions = {}
 ): Promise<NodeStatusResponse> {
 	const doFetch = resolveFetch(options.fetchImpl);
@@ -190,7 +328,7 @@ export async function fetchNodeStatus(
 		response = await doFetch(url, {
 			method: 'GET',
 			headers: {
-				Authorization: `Bearer ${token}`,
+				Authorization: `Bearer ${accessToken}`,
 				Accept: 'application/json'
 			},
 			cache: 'no-store',
@@ -215,7 +353,7 @@ export async function fetchNodeStatus(
 
 export async function rotateNodeToken(
 	nodeId: string,
-	currentToken: string,
+	accessToken: string,
 	options: ApiRequestOptions = {}
 ): Promise<RotateTokenResponse> {
 	const doFetch = resolveFetch(options.fetchImpl);
@@ -228,14 +366,14 @@ export async function rotateNodeToken(
 		response = await doFetch(url, {
 			method: 'POST',
 			headers: {
-				Authorization: `Bearer ${currentToken}`,
+				Authorization: `Bearer ${accessToken}`,
 				Accept: 'application/json'
 			},
 			signal: options.signal
 		});
 	} catch (err) {
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
-		throw new ApiError(0, 'Network error while rotating bearer token.');
+		throw new ApiError(0, 'Network error while rotating RPC bearer token.');
 	}
 
 	if (!response.ok) {
@@ -252,7 +390,7 @@ export async function rotateNodeToken(
 
 export async function fetchNodeLogs(
 	nodeId: string,
-	token: string,
+	accessToken: string,
 	tail: number = 100,
 	options: ApiRequestOptions = {}
 ): Promise<NodeLogsResponse> {
@@ -267,7 +405,7 @@ export async function fetchNodeLogs(
 		response = await doFetch(url, {
 			method: 'GET',
 			headers: {
-				Authorization: `Bearer ${token}`,
+				Authorization: `Bearer ${accessToken}`,
 				Accept: 'application/json'
 			},
 			cache: 'no-store',
@@ -298,12 +436,12 @@ export interface SendNodeRpcResult {
 }
 
 /**
- * Sends a raw JSON-RPC payload verbatim and returns the raw response body text verbatim,
- * preserving lossless `u64` integer values on both request and response.
+ * Sends a raw JSON-RPC payload verbatim using the per-node RPC bearer token (never the user JWT)
+ * and returns the raw response body text verbatim, preserving lossless `u64` integer values.
  */
 export async function sendNodeRpc(
 	rpcUrl: string,
-	token: string,
+	rpcToken: string,
 	rawBody: string,
 	options: ApiRequestOptions = {}
 ): Promise<SendNodeRpcResult> {
@@ -314,7 +452,7 @@ export async function sendNodeRpc(
 		response = await doFetch(rpcUrl, {
 			method: 'POST',
 			headers: {
-				Authorization: `Bearer ${token}`,
+				Authorization: `Bearer ${rpcToken}`,
 				'Content-Type': 'application/json',
 				Accept: 'application/json'
 			},
@@ -345,7 +483,7 @@ export interface DownloadBackupResult {
 
 export async function downloadNodeBackup(
 	nodeId: string,
-	token: string,
+	accessToken: string,
 	includeWallet: boolean,
 	options: ApiRequestOptions = {}
 ): Promise<DownloadBackupResult> {
@@ -361,7 +499,7 @@ export async function downloadNodeBackup(
 		response = await doFetch(url, {
 			method: 'GET',
 			headers: {
-				Authorization: `Bearer ${token}`
+				Authorization: `Bearer ${accessToken}`
 			},
 			cache: 'no-store',
 			signal: options.signal
@@ -390,11 +528,16 @@ export async function downloadNodeBackup(
 	return { blob, filename, includesWallet: includeWallet, isEmpty };
 }
 
+export interface DeleteNodeResponse {
+	nodeId: string;
+	status: 'deleted';
+}
+
 export async function destroyNode(
 	nodeId: string,
-	token: string,
+	accessToken: string,
 	options: ApiRequestOptions = {}
-): Promise<void> {
+): Promise<DeleteNodeResponse> {
 	const doFetch = resolveFetch(options.fetchImpl);
 	const url = buildApiUrl(
 		`/api/nodes/${encodeURIComponent(nodeId)}`,
@@ -405,29 +548,31 @@ export async function destroyNode(
 		response = await doFetch(url, {
 			method: 'DELETE',
 			headers: {
-				Authorization: `Bearer ${token}`,
+				Authorization: `Bearer ${accessToken}`,
 				Accept: 'application/json'
 			},
 			signal: options.signal
 		});
 	} catch (err) {
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
-		throw new ApiError(0, 'Network error while destroying node.');
+		throw new ApiError(0, 'Network error while terminating node.');
 	}
 
-	// Treat 404 as already destroyed so the UI can cleanly return to the Launch View.
+	// Treat 404 as already deleted so the UI can cleanly return to the Launch View.
 	if (response.status === 404) {
-		return;
+		return { nodeId, status: 'deleted' };
 	}
 
 	if (!response.ok) {
 		const serverMessage = await readServerErrorMessage(response);
 		throw new ApiError(
 			response.status,
-			serverMessage ?? `Destroy failed (HTTP ${response.status}).`,
+			serverMessage ?? `Terminate failed (HTTP ${response.status}).`,
 			serverMessage
 		);
 	}
+
+	return (await response.json()) as DeleteNodeResponse;
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

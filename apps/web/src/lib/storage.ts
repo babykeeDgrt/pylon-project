@@ -5,7 +5,7 @@ import {
 } from './format';
 
 /**
- * Loads the active node session from `sessionStorage` (never `localStorage`).
+ * Loads the active node RPC token record from `sessionStorage` (never `localStorage`).
  */
 export function loadActiveNodeSession(): ActiveNodeSession | null {
 	if (typeof window === 'undefined') return null;
@@ -17,7 +17,21 @@ export function loadActiveNodeSession(): ActiveNodeSession | null {
 }
 
 /**
- * Persists the active node session in `sessionStorage` for the current browser tab only.
+ * Returns the tab-scoped plaintext RPC bearer token ONLY if it belongs to `nodeId`.
+ * Clears any stale token stored for a different node.
+ */
+export function loadRpcTokenForNode(nodeId: string): string | null {
+	const stored = loadActiveNodeSession();
+	if (!stored) return null;
+	if (stored.nodeId !== nodeId) {
+		clearActiveNodeSession();
+		return null;
+	}
+	return stored.token;
+}
+
+/**
+ * Persists the active node RPC bearer token in `sessionStorage` for the current browser tab only.
  */
 export function saveActiveNodeSession(session: ActiveNodeSession): void {
 	if (typeof window === 'undefined') return;
@@ -29,7 +43,7 @@ export function saveActiveNodeSession(session: ActiveNodeSession): void {
 }
 
 /**
- * Clears the active node session from `sessionStorage`.
+ * Clears the active node RPC bearer token from `sessionStorage`.
  */
 export function clearActiveNodeSession(): void {
 	if (typeof window === 'undefined') return;

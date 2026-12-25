@@ -34,7 +34,23 @@ export const API_NODES_RATE_LIMIT_PER_MIN = 30;
 export const API_CREATE_NODE_RATE_LIMIT_PER_HOUR = 5;
 
 export const NODE_CUSTODY_NOTICE =
-  '01 Ephemeral Dev/Staging Node — do not fund with mainnet or production funds.';
+  '01 Dedicated Parano1d Node — keys are sealed with AES-256-GCM when suspended.';
+
+export const DEFAULT_SUSPENDED_GRACE_DAYS = 7;
+export const DEFAULT_PAID_PERIOD_DAYS = 30;
+
+export const AUTH_MODES = ['supabase', 'local-test'] as const;
+export type AuthMode = (typeof AUTH_MODES)[number];
+
+export const DEFAULT_PLAN_SPEC = {
+  name: 'Dedicated Node',
+  cpu: '1 vCPU',
+  ram: '2 GiB RAM',
+  memoryLimit: '2g',
+  cpuLimit: '1',
+} as const;
+
+export const SEALED_KEY_FILES = ['wallet.key', 'p2p_identity.key'] as const;
 
 export const BLOCKED_PROCESS_RPC_METHODS = ['stop', 'paranoid_stop'] as const;
 
@@ -68,6 +84,7 @@ export const JSON_RPC_ERROR_CODES = {
   INVALID_PARAMS: -32602,
   INTERNAL_ERROR: -32603,
   UNAUTHORIZED: -32001,
+  PAYMENT_REQUIRED: -32002,
   FORBIDDEN_METHOD: -32003,
   NODE_NOT_FOUND: -32004,
   PAYLOAD_TOO_LARGE: -32013,

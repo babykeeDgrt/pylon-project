@@ -5,8 +5,9 @@ import {
 	buildApiUrl,
 	buildCurlSnippet,
 	buildTypeScriptSnippet,
+	computeGraceDeletionDate,
 	extractBackupFilename,
-	formatCountdown,
+	formatBillingEventType,
 	formatJsonLossless,
 	formatMicronoidAsNoid,
 	formatMicronoidRaw,
@@ -14,42 +15,8 @@ import {
 	getSyncStateLabel,
 	isMockMode,
 	parseActiveNodeSession,
-	resolveAbsoluteRpcUrl,
-	validateTtlInput
+	resolveAbsoluteRpcUrl
 } from './format';
-
-describe('formatCountdown', () => {
-	it('formats hours, minutes, and seconds including >24h TTLs', () => {
-		const base = Date.parse('2026-12-25T10:00:00.000Z');
-		const expires = new Date(base + (72 * 3600 + 5 * 60 + 9) * 1000).toISOString();
-		expect(formatCountdown(expires, base)).toEqual({
-			label: '72:05:09',
-			remainingMs: (72 * 3600 + 5 * 60 + 9) * 1000,
-			expired: false,
-			urgent: false
-		});
-	});
-
-	it('marks countdown urgent when less than 1 hour remains', () => {
-		const base = Date.parse('2026-12-25T10:00:00.000Z');
-		const expires = new Date(base + 59 * 60 * 1000).toISOString();
-		const res = formatCountdown(expires, base);
-		expect(res.label).toBe('00:59:00');
-		expect(res.expired).toBe(false);
-		expect(res.urgent).toBe(true);
-	});
-
-	it('clamps expired timestamps to 00:00:00', () => {
-		const base = Date.parse('2026-12-25T10:00:00.000Z');
-		const expires = new Date(base - 15_000).toISOString();
-		expect(formatCountdown(expires, base)).toEqual({
-			label: '00:00:00',
-			remainingMs: 0,
-			expired: true,
-			urgent: true
-		});
-	});
-});
 
 describe('buildCurlSnippet', () => {
 	it('builds a POSIX-safe curl command calling paranoid_getContractProtocol', () => {
@@ -84,19 +51,31 @@ describe('URL helpers', () => {
 });
 
 describe('parseActiveNodeSession', () => {
-	it('accepts valid session records and rejects malformed ones', () => {
-		const valid = JSON.stringify({
+	it('accepts valid session records (with or without paidUntil) and rejects malformed ones', () => {
+		const validWithPaidUntil = JSON.stringify({
 			nodeId: 'abc',
 			rpcUrl: '/rpc/abc',
 			token: 'secret',
-			expiresAt: '2026-12-26T00:00:00.000Z'
+			paidUntil: '2027-01-25T00:00:00.000Z'
 		});
-		expect(parseActiveNodeSession(valid)).toEqual({
+		expect(parseActiveNodeSession(validWithPaidUntil)).toEqual({
 			nodeId: 'abc',
 			rpcUrl: '/rpc/abc',
 			token: 'secret',
-			expiresAt: '2026-12-26T00:00:00.000Z'
+			paidUntil: '2027-01-25T00:00:00.000Z'
 		});
+
+		const validMinimal = JSON.stringify({
+			nodeId: 'abc',
+			rpcUrl: '/rpc/abc',
+			token: 'secret'
+		});
+		expect(parseActiveNodeSession(validMinimal)).toEqual({
+			nodeId: 'abc',
+			rpcUrl: '/rpc/abc',
+			token: 'secret'
+		});
+
 		expect(parseActiveNodeSession(null)).toBeNull();
 		expect(parseActiveNodeSession('not-json')).toBeNull();
 		expect(parseActiveNodeSession(JSON.stringify({ nodeId: 'abc' }))).toBeNull();
@@ -104,49 +83,58 @@ describe('parseActiveNodeSession', () => {
 });
 
 describe('getStatusDisplay', () => {
-	it('distinguishes Provisioning, Initializing, Syncing, Synced, Error, and Destroyed', () => {
+	it('distinguishes provisioning, active (initializing/syncing/synced), suspended, and deleted', () => {
 		const provisioning = getStatusDisplay('provisioning', false);
 		expect(provisioning.label).toBe('Provisioning');
-		expect(provisioning.description).toBe('Container is starting up.');
-		expect(provisioning.description).not.toContain('hardware check');
+		expect(provisioning.description).toBe('Dedicated container is starting up.');
 
-		const initializing = getStatusDisplay('running', false, null, null);
-		expect(initializing.label).toBe('Running');
+		const initializing = getStatusDisplay('active', false, null, null);
+		expect(initializing.label).toBe('Dedicated · Active');
+		expect(initializing.tone).toBe('sky');
 		expect(initializing.description).toContain('initializing');
 
-		const syncing = getStatusDisplay('running', false, 120, 3);
-		expect(syncing.label).toBe('Running');
+		const syncing = getStatusDisplay('active', false, 120, 3);
+		expect(syncing.label).toBe('Dedicated · Active');
 		expect(syncing.description).toContain('syncing with peers');
 
-		const synced = getStatusDisplay('running', true, 12345, 4);
-		expect(synced.label).toBe('Synced');
+		const synced = getStatusDisplay('active', true, 12345, 4);
+		expect(synced.label).toBe('Dedicated · Active');
+		expect(synced.tone).toBe('emerald');
 		expect(synced.description).toBe('Node is synced and ready.');
 
-		expect(getStatusDisplay('error', false).label).toBe('Error');
-		expect(getStatusDisplay('destroyed', false).label).toBe('Destroyed');
+		const suspended = getStatusDisplay('suspended', false);
+		expect(suspended.label).toBe('Suspended · Payment Required');
+		expect(suspended.icon).toBe('lock');
+		expect(suspended.description).toContain('AES-256-GCM');
+
+		const deleted = getStatusDisplay('deleted', false);
+		expect(deleted.label).toBe('Deleted');
+		expect(deleted.tone).toBe('zinc');
 	});
 });
 
 describe('getSyncStateLabel', () => {
 	const makeStatus = (overrides: Partial<NodeStatusResponse> = {}): NodeStatusResponse => ({
-		status: 'running',
+		status: 'active',
+		plan: 'dedicated',
 		blockHeight: null,
 		peers: null,
 		synced: false,
-		expiresAt: '2026-12-26T00:00:00.000Z',
+		paidUntil: '2027-01-25T00:00:00.000Z',
+		suspendedAt: null,
 		...overrides
 	});
 
-	it('returns Destroyed when nodeGone is true regardless of nodeStatus', () => {
-		expect(getSyncStateLabel(null, true)).toBe('Destroyed');
-		expect(getSyncStateLabel(makeStatus({ status: 'error' }), true)).toBe('Destroyed');
+	it('returns Deleted when nodeGone is true or status is deleted', () => {
+		expect(getSyncStateLabel(null, true)).toBe('Deleted');
+		expect(getSyncStateLabel(makeStatus({ status: 'deleted' }), false)).toBe('Deleted');
 		expect(getSyncStateLabel(makeStatus({ synced: true, blockHeight: 42, peers: 3 }), true)).toBe(
-			'Destroyed'
+			'Deleted'
 		);
 	});
 
-	it('returns Error when status is error', () => {
-		expect(getSyncStateLabel(makeStatus({ status: 'error' }), false)).toBe('Error');
+	it('returns Suspended when status is suspended', () => {
+		expect(getSyncStateLabel(makeStatus({ status: 'suspended' }), false)).toBe('Suspended');
 	});
 
 	it('returns Provisioning before first status poll and while provisioning', () => {
@@ -160,16 +148,32 @@ describe('getSyncStateLabel', () => {
 		);
 	});
 
-	it('returns Initializing when running unsynced with null height and peers', () => {
+	it('returns Initializing when active unsynced with null height and peers', () => {
 		expect(getSyncStateLabel(makeStatus({ blockHeight: null, peers: null }), false)).toBe(
 			'Initializing'
 		);
 	});
 
-	it('returns Syncing when running unsynced with height or peers present', () => {
+	it('returns Syncing when active unsynced with height or peers present', () => {
 		expect(getSyncStateLabel(makeStatus({ blockHeight: 120, peers: 3 }), false)).toBe('Syncing');
 		expect(getSyncStateLabel(makeStatus({ blockHeight: 0, peers: null }), false)).toBe('Syncing');
 		expect(getSyncStateLabel(makeStatus({ blockHeight: null, peers: 2 }), false)).toBe('Syncing');
+	});
+});
+
+describe('computeGraceDeletionDate & formatBillingEventType', () => {
+	it('adds grace days cleanly and returns null for invalid inputs', () => {
+		expect(computeGraceDeletionDate('2026-12-25T00:00:00.000Z', 7)).toBe(
+			'2027-01-01T00:00:00.000Z'
+		);
+		expect(computeGraceDeletionDate(null, 7)).toBeNull();
+		expect(computeGraceDeletionDate('not-a-date', 7)).toBeNull();
+	});
+
+	it('formats billing event type slugs cleanly', () => {
+		expect(formatBillingEventType('node_created')).toBe('Node Created');
+		expect(formatBillingEventType('node.suspended')).toBe('Node Suspended');
+		expect(formatBillingEventType('')).toBe('Event');
 	});
 });
 
@@ -191,27 +195,7 @@ describe('isMockMode & extractBackupFilename', () => {
 				db: 'ok',
 				activeNodes: 0,
 				maxNodes: 5,
-				hardwareCheck: 'skipped',
-				hardwareCheckMessage: 'Hardware check skipped because PARANO1D_MOCK=1'
-			})
-		).toBe(true);
-		expect(
-			isMockMode({
-				status: 'ok',
-				db: 'ok',
-				activeNodes: 0,
-				maxNodes: 5,
 				hardwareCheck: 'pass'
-			})
-		).toBe(false);
-		expect(
-			isMockMode({
-				status: 'ok',
-				db: 'ok',
-				activeNodes: 0,
-				maxNodes: 5,
-				hardwareCheck: 'pass',
-				hardwareCheckMessage: 'Hardware check passed on x86_64'
 			})
 		).toBe(false);
 	});
@@ -225,16 +209,6 @@ describe('isMockMode & extractBackupFilename', () => {
 			)
 		).toBe('noid-backup-123.tar.gz');
 		expect(extractBackupFilename(null, 'node/1', true)).toBe('noid-node-node1-with-wallet.tar.gz');
-	});
-});
-
-describe('validateTtlInput', () => {
-	it('enforces shared 1..72 integer bounds', () => {
-		expect(validateTtlInput('24')).toEqual({ valid: true, value: 24, error: null });
-		expect(validateTtlInput('0').valid).toBe(false);
-		expect(validateTtlInput('73').valid).toBe(false);
-		expect(validateTtlInput('12.5').valid).toBe(false);
-		expect(validateTtlInput('').valid).toBe(false);
 	});
 });
 
@@ -287,11 +261,6 @@ describe('buildTypeScriptSnippet & RPC_PLAYGROUND_PRESETS', () => {
 		for (const preset of RPC_PLAYGROUND_PRESETS) {
 			expect(() => JSON.parse(preset.payload)).not.toThrow();
 		}
-
-		const intentPreset = RPC_PLAYGROUND_PRESETS.find((p) => p.id === 'prepareNativeIntent');
-		const parsedIntent = JSON.parse(intentPreset!.payload) as { method: string; params: unknown[] };
-		expect(parsedIntent.method).toBe('paranoid_prepareNativeIntent');
-		expect(typeof parsedIntent.params[0]).toBe('string');
 
 		const batchPreset = RPC_PLAYGROUND_PRESETS.find((p) => p.id === 'batchDemo');
 		const parsedBatch = JSON.parse(batchPreset!.payload) as unknown[];

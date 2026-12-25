@@ -1,20 +1,24 @@
 <script lang="ts">
-	import {
-		DEFAULT_NODE_TTL_HOURS,
-		MAX_NODE_TTL_HOURS,
-		MIN_NODE_TTL_HOURS,
-		type CreateNodeResponse,
-		type HealthResponse
-	} from '@noid-cloud/shared';
+	import type { CreateNodeResponse, HealthResponse, PlanSpec } from '@noid-cloud/shared';
 	import { ApiError, createNode, fetchHealth } from '$lib/api';
-	import { isMockMode, TTL_PRESETS, validateTtlInput } from '$lib/format';
+	import { isMockMode } from '$lib/format';
 	import Icon from './Icon.svelte';
 
 	let {
+		accessToken,
+		planSpec,
+		configMockMode = false,
 		onLaunched,
+		onRefreshAccount,
+		onUnauthorized,
 		onAnnounce
 	}: {
+		accessToken: string;
+		planSpec: PlanSpec;
+		configMockMode?: boolean;
 		onLaunched: (node: CreateNodeResponse) => void;
+		onRefreshAccount: () => Promise<void>;
+		onUnauthorized: () => void;
 		onAnnounce: (message: string) => void;
 	} = $props();
 
@@ -22,23 +26,19 @@
 	let healthLoading = $state(true);
 	let healthError = $state<string | null>(null);
 
-	let ttlRaw = $state(String(DEFAULT_NODE_TTL_HOURS));
-	let adminApiKey = $state('');
-	let showAdminKey = $state(false);
 	let launching = $state(false);
 	let launchError = $state<string | null>(null);
 
-	let ttlValidation = $derived(validateTtlInput(ttlRaw));
 	let isFull = $derived(health !== null && health.activeNodes >= health.maxNodes);
 	let dbFailed = $derived(health?.db === 'error');
 	let hwFailed = $derived(health?.hardwareCheck === 'fail');
-	let mockMode = $derived(isMockMode(health));
+	let mockMode = $derived(configMockMode || isMockMode(health));
 	let slotsPercent = $derived(
 		health && health.maxNodes > 0
 			? Math.min(100, Math.round((health.activeNodes / health.maxNodes) * 100))
 			: 0
 	);
-	let canLaunch = $derived(!launching && !isFull && !dbFailed && !hwFailed && ttlValidation.valid);
+	let canLaunch = $derived(!launching && !isFull && !dbFailed && !hwFailed);
 
 	async function refreshHealth(signal?: AbortSignal) {
 		try {
@@ -68,28 +68,29 @@
 
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (!canLaunch || ttlValidation.value === null) return;
+		if (!canLaunch) return;
 
 		launching = true;
 		launchError = null;
 		try {
-			const created = await createNode({
-				ttlHours: ttlValidation.value,
-				adminApiKey: adminApiKey.trim() || undefined
-			});
-			// Clear sensitive key from memory immediately after successful launch.
-			adminApiKey = '';
-			showAdminKey = false;
-			onAnnounce(`Dev node ${created.nodeId} launched.`);
+			const created = await createNode(accessToken, { plan: 'dedicated' });
+			onAnnounce(`Dedicated node ${created.nodeId} deployed.`);
 			onLaunched(created);
 		} catch (err) {
+			if (err instanceof ApiError && err.status === 401) {
+				onUnauthorized();
+				return;
+			}
 			const message =
 				err instanceof ApiError
 					? err.message
-					: 'Unexpected error while launching the dev node.';
+					: 'Unexpected error while deploying your dedicated node.';
 			launchError = message;
 			onAnnounce(message);
-			// Refresh capacity after failures like 429/503.
+			if (err instanceof ApiError && err.status === 409) {
+				await onRefreshAccount();
+				return;
+			}
 			refreshHealth();
 		} finally {
 			launching = false;
@@ -98,20 +99,24 @@
 </script>
 
 <div data-testid="launch-view" class="space-y-6">
-	<!-- Intro + Capacity card -->
+	<!-- Intro + Plan + Capacity card -->
 	<section
 		class="rounded-xl border border-zinc-800 bg-zinc-900/80 p-5 sm:p-6"
 		aria-labelledby="launch-heading"
 	>
 		<div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
 			<div class="space-y-1.5">
-				<h1 id="launch-heading" tabindex="-1" class="text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl">
-					Launch a 01 Parano1d Node
+				<h1
+					id="launch-heading"
+					tabindex="-1"
+					class="text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl"
+				>
+					Deploy a Dedicated Parano1d Node
 				</h1>
 				<p class="max-w-xl text-sm leading-relaxed text-zinc-400">
-					Spins up an ephemeral, single-tenant <code class="font-mono text-zinc-300">parano1d v2.1.0</code>
-					node with a bearer-authenticated CORS JSON-RPC gateway, built-in wallet inspection,
-					playground, and container logs.
+					Provisions your isolated, single-tenant
+					<code class="font-mono text-zinc-300">parano1d v2.1.0</code> node with an authenticated
+					JSON-RPC gateway, wallet inspection, backup archives, and live container logs.
 				</p>
 			</div>
 
@@ -130,11 +135,49 @@
 			</button>
 		</div>
 
+		<!-- Dedicated Plan Summary -->
+		<div
+			data-testid="dedicated-plan-card"
+			class="mt-5 rounded-lg border border-emerald-500/30 bg-zinc-950 p-4 sm:p-5"
+		>
+			<div class="flex flex-wrap items-start justify-between gap-3">
+				<div>
+					<div class="flex items-center gap-2">
+						<h2 class="text-sm font-semibold text-zinc-50">{planSpec.name}</h2>
+						<span
+							class="rounded-full border border-emerald-500/40 bg-emerald-950/70 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-200"
+						>
+							Single-tenant
+						</span>
+					</div>
+					<p class="mt-1 font-mono text-xs text-emerald-300">
+						{planSpec.cpu} · {planSpec.ram}
+					</p>
+				</div>
+				<span class="text-xs font-medium text-zinc-400">One node per account</span>
+			</div>
+
+			<ul class="mt-4 grid gap-2 text-xs text-zinc-300 sm:grid-cols-3">
+				<li class="flex items-center gap-2">
+					<Icon name="check" class="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+					<span>No host ports published</span>
+				</li>
+				<li class="flex items-center gap-2">
+					<Icon name="lock" class="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+					<span>AES-256-GCM key sealing on suspend</span>
+				</li>
+				<li class="flex items-center gap-2">
+					<Icon name="shield" class="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+					<span>Bearer-authenticated RPC gateway</span>
+				</li>
+			</ul>
+		</div>
+
 		<!-- Capacity & Health readout -->
-		<div class="mt-5 rounded-lg border border-zinc-800 bg-zinc-950 p-4">
+		<div class="mt-4 rounded-lg border border-zinc-800 bg-zinc-950 p-4">
 			<div class="flex flex-wrap items-center justify-between gap-3">
 				<div>
-					<p class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Capacity</p>
+					<p class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Cluster Capacity</p>
 					<p
 						data-testid="capacity-readout"
 						aria-live="polite"
@@ -189,16 +232,16 @@
 											: 'Pending'}
 							</span>
 						</span>
+					{/if}
 
-						{#if mockMode}
-							<span
-								data-testid="mock-mode-badge"
-								class="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-950/60 px-2.5 py-1 text-sky-200"
-							>
-								<Icon name="terminal" class="h-3.5 w-3.5" />
-								<span>Mock mode</span>
-							</span>
-						{/if}
+					{#if mockMode}
+						<span
+							data-testid="mock-mode-badge"
+							class="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-950/60 px-2.5 py-1 text-sky-200"
+						>
+							<Icon name="terminal" class="h-3.5 w-3.5" />
+							<span>Mock mode</span>
+						</span>
 					{/if}
 				</div>
 			</div>
@@ -240,114 +283,15 @@
 			{:else if isFull}
 				<p role="alert" class="mt-3 flex items-center gap-2 text-xs text-amber-300">
 					<Icon name="warning" class="h-3.5 w-3.5 shrink-0" />
-					<span>All {health?.maxNodes} slots are currently occupied. Destroy a node or wait for a TTL to expire.</span>
+					<span>All {health?.maxNodes} dedicated slots are currently occupied. Please try again later.</span>
 				</p>
 			{:else if health?.hardwareCheck === 'skipped' && health.hardwareCheckMessage}
 				<p class="mt-3 text-xs text-zinc-400">{health.hardwareCheckMessage}</p>
 			{/if}
 		</div>
 
-		<!-- Launch Form -->
-		<form onsubmit={handleSubmit} class="mt-6 space-y-5" novalidate>
-			<!-- TTL Selector -->
-			<div class="space-y-2">
-				<div class="flex flex-wrap items-baseline justify-between gap-2">
-					<label for="node-ttl-hours" class="text-sm font-medium text-zinc-200">
-						Node Lifetime (TTL in hours)
-					</label>
-					<span id="node-ttl-hint" class="text-xs text-zinc-400">
-						Auto-destroyed after {MIN_NODE_TTL_HOURS}–{MAX_NODE_TTL_HOURS} hours (default {DEFAULT_NODE_TTL_HOURS}h)
-					</span>
-				</div>
-
-				<div class="flex flex-wrap items-center gap-2">
-					<div class="relative flex items-center">
-						<input
-							id="node-ttl-hours"
-							data-testid="ttl-input"
-							type="number"
-							inputmode="numeric"
-							min={MIN_NODE_TTL_HOURS}
-							max={MAX_NODE_TTL_HOURS}
-							step="1"
-							bind:value={ttlRaw}
-							aria-describedby="node-ttl-hint{ttlValidation.error ? ' node-ttl-error' : ''}"
-							aria-invalid={!ttlValidation.valid}
-							class="w-24 rounded-md border bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100 transition {ttlValidation.valid
-								? 'border-zinc-700 hover:border-zinc-500'
-								: 'border-rose-500 text-rose-200'}"
-						/>
-						<span class="ml-2 text-sm text-zinc-400">hours</span>
-					</div>
-
-					<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick TTL presets">
-						{#each TTL_PRESETS as preset (preset)}
-							<button
-								type="button"
-								data-testid="ttl-preset-{preset}"
-								aria-pressed={ttlValidation.valid && ttlValidation.value === preset}
-								onclick={() => (ttlRaw = String(preset))}
-								class="rounded-md border px-2.5 py-1.5 font-mono text-xs font-medium transition {ttlValidation.valid && ttlValidation.value === preset
-									? 'border-emerald-500/70 bg-emerald-950/70 text-emerald-200'
-									: 'border-zinc-700 bg-zinc-800/70 text-zinc-300 hover:border-zinc-500 hover:bg-zinc-700'}"
-							>
-								{preset}h
-							</button>
-						{/each}
-					</div>
-				</div>
-
-				{#if ttlValidation.error}
-					<p id="node-ttl-error" role="alert" class="text-xs text-rose-300">
-						{ttlValidation.error}
-					</p>
-				{/if}
-			</div>
-
-			<!-- Collapsible Admin API Key -->
-			<details
-				data-testid="admin-key-details"
-				class="rounded-lg border border-zinc-800 bg-zinc-950/70"
-			>
-				<summary
-					class="flex cursor-pointer items-center gap-2 px-4 py-3 text-sm font-medium text-zinc-300 transition hover:text-zinc-100"
-				>
-					<Icon name="chevron" class="details-chevron h-4 w-4 text-zinc-400 transition-transform" />
-					<Icon name="key" class="h-4 w-4 text-zinc-400" />
-					<span>Admin API Key</span>
-					<span class="ml-auto text-xs font-normal text-zinc-500">Optional</span>
-				</summary>
-				<div class="space-y-2 border-t border-zinc-800 px-4 py-3">
-					<p id="admin-key-hint" class="text-xs text-zinc-400">
-						Only required when the control plane enforces <code class="font-mono text-zinc-300">ADMIN_API_KEY</code>. Held in memory only for this launch request and never saved to browser storage.
-					</p>
-					<label for="admin-api-key" class="visually-hidden">Admin API Key</label>
-					<div class="flex items-center gap-2">
-						<input
-							id="admin-api-key"
-							data-testid="admin-key-input"
-							type={showAdminKey ? 'text' : 'password'}
-							autocomplete="off"
-							spellcheck="false"
-							placeholder="Bearer key (if required)"
-							bind:value={adminApiKey}
-							aria-describedby="admin-key-hint"
-							class="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 font-mono text-sm text-zinc-100 placeholder:text-zinc-500"
-						/>
-						<button
-							type="button"
-							aria-pressed={showAdminKey}
-							aria-label={showAdminKey ? 'Hide Admin API Key' : 'Show Admin API Key'}
-							onclick={() => (showAdminKey = !showAdminKey)}
-							class="inline-flex items-center justify-center rounded-md border border-zinc-700 bg-zinc-800 p-2 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-700"
-						>
-							<Icon name={showAdminKey ? 'eye-off' : 'eye'} class="h-4 w-4" />
-						</button>
-					</div>
-				</div>
-			</details>
-
-			<!-- Error alert -->
+		<!-- Deploy Form -->
+		<form onsubmit={handleSubmit} class="mt-6 space-y-4">
 			{#if launchError}
 				<div
 					data-testid="launch-error"
@@ -359,8 +303,7 @@
 				</div>
 			{/if}
 
-			<!-- Primary CTA -->
-			<div class="flex flex-col gap-3 pt-1 sm:flex-row sm:items-center sm:justify-between">
+			<div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 				<button
 					type="submit"
 					data-testid="launch-button"
@@ -369,24 +312,24 @@
 				>
 					{#if launching}
 						<Icon name="spinner" class="h-4 w-4" />
-						<span>Launching Dev Node…</span>
+						<span>Deploying Dedicated Node…</span>
 					{:else if isFull}
 						<Icon name="stop" class="h-4 w-4" />
 						<span>All Slots Full</span>
 					{:else}
 						<Icon name="server" class="h-4 w-4" />
-						<span>Launch Dev Node</span>
+						<span>Deploy Dedicated Node</span>
 					{/if}
 				</button>
 				<p class="text-xs text-zinc-400">
-					1 CPU · 2 GiB RAM · No host ports published · Bearer-auth RPC
+					{planSpec.cpu} · {planSpec.ram} · Dedicated volume · Authenticated RPC
 				</p>
 			</div>
 		</form>
 	</section>
 
-	<!-- Brief engineering summary -->
-	<section class="grid gap-3 sm:grid-cols-3" aria-label="Node constraints">
+	<!-- Architecture summary -->
+	<section class="grid gap-3 sm:grid-cols-3" aria-label="Node architecture">
 		<div class="rounded-lg border border-zinc-800/90 bg-zinc-900/50 p-4">
 			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">
 				Denylisted RPC Gateway
@@ -398,15 +341,22 @@
 			</p>
 		</div>
 		<div class="rounded-lg border border-zinc-800/90 bg-zinc-900/50 p-4">
-			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">Tab-Scoped Secret</h2>
+			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+				AES-256-GCM Key Sealing
+			</h2>
 			<p class="mt-1 text-xs leading-relaxed text-zinc-400">
-				The bearer token is returned once and stored only in this browser tab's <code class="font-mono text-zinc-300">sessionStorage</code>.
+				When suspended, <code class="font-mono text-zinc-300">wallet.key</code> and
+				<code class="font-mono text-zinc-300">p2p_identity.key</code> are sealed at rest while
+				backups remain downloadable.
 			</p>
 		</div>
 		<div class="rounded-lg border border-zinc-800/90 bg-zinc-900/50 p-4">
-			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">Backup &amp; Destroy</h2>
+			<h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+				Tab-Scoped RPC Secret
+			</h2>
 			<p class="mt-1 text-xs leading-relaxed text-zinc-400">
-				Export a <code class="font-mono text-zinc-300">.tar.gz</code> backup anytime, and destroy containers and volumes with one click.
+				Your node RPC bearer token is stored hash-only on the server and cached solely in this
+				tab's <code class="font-mono text-zinc-300">sessionStorage</code>.
 			</p>
 		</div>
 	</section>

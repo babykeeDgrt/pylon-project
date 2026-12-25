@@ -74,6 +74,19 @@ is_placeholder_email() {
   [[ -z "${val}" || "${val}" == "ops@example.com" || "${val}" == *@example.com || "${val}" == *"your-email"* ]]
 }
 
+is_placeholder_supabase_url() {
+  local val="${1,,}"
+  [[ -z "${val}" || "${val}" == *"your-project-ref"* || "${val}" == *"example.supabase.co"* || "${val}" == *"example.com"* ]]
+}
+
+secret_status() {
+  if [[ -n "$1" ]]; then
+    printf 'set'
+  else
+    printf 'missing'
+  fi
+}
+
 install_docker() {
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     log "Docker Engine and Docker Compose plugin already installed."
@@ -182,27 +195,61 @@ main() {
 
   configure_ufw
 
-  local domain tls_email allowed_origins admin_api_key
+  local domain tls_email auth_mode supabase_url supabase_anon_key supabase_service_role_key encryption_master_key allowed_origins admin_api_key
   domain="$(read_env_value DOMAIN "${ENV_FILE}")"
   tls_email="$(read_env_value TLS_EMAIL "${ENV_FILE}")"
+  auth_mode="$(read_env_value AUTH_MODE "${ENV_FILE}")"
+  auth_mode="${auth_mode:-supabase}"
+  supabase_url="$(read_env_value SUPABASE_URL "${ENV_FILE}")"
+  supabase_anon_key="$(read_env_value SUPABASE_ANON_KEY "${ENV_FILE}")"
+  supabase_service_role_key="$(read_env_value SUPABASE_SERVICE_ROLE_KEY "${ENV_FILE}")"
+  encryption_master_key="$(read_env_value ENCRYPTION_MASTER_KEY "${ENV_FILE}")"
   allowed_origins="$(read_env_value ALLOWED_ORIGINS "${ENV_FILE}")"
   admin_api_key="$(read_env_value ADMIN_API_KEY "${ENV_FILE}")"
 
+  local missing_required=0
   if [[ "${env_created}" -eq 1 ]] || is_placeholder_domain "${domain}" || is_placeholder_email "${tls_email}"; then
+    missing_required=1
+  fi
+  if [[ -z "${encryption_master_key}" ]]; then
+    missing_required=1
+  fi
+  if [[ "${auth_mode}" == "supabase" ]]; then
+    if is_placeholder_supabase_url "${supabase_url}" || [[ -z "${supabase_anon_key}" ]] || [[ -z "${supabase_service_role_key}" ]]; then
+      missing_required=1
+    fi
+  fi
+
+  if [[ "${missing_required}" -eq 1 ]]; then
     err "Please edit ${ENV_FILE} and set valid values for:"
     err "  - DOMAIN (currently: '${domain}')"
     err "  - TLS_EMAIL (currently: '${tls_email}')"
+    err "  - AUTH_MODE (currently: '${auth_mode}'; use 'supabase' for production)"
+    if [[ "${auth_mode}" == "supabase" ]]; then
+      err "  - SUPABASE_URL (currently: '${supabase_url}')"
+      err "  - SUPABASE_ANON_KEY ($(secret_status "${supabase_anon_key}"))"
+      err "  - SUPABASE_SERVICE_ROLE_KEY ($(secret_status "${supabase_service_role_key}"))"
+    fi
+    err "  - ENCRYPTION_MASTER_KEY ($(secret_status "${encryption_master_key}"); generate with: openssl rand -base64 32)"
     err "  - ALLOWED_ORIGINS (recommended: your hosted Clause IDE origin)"
-    err "  - ADMIN_API_KEY (recommended: openssl rand -base64 32)"
+    err "  - ADMIN_API_KEY (recommended for /api/admin/*: openssl rand -base64 32)"
+    if [[ "${auth_mode}" == "supabase" ]]; then
+      err "Before first boot, apply supabase/migrations/001_init.sql to your Supabase Postgres project."
+    fi
     err "Then re-run: ${SCRIPT_DIR}/gcp-vm-setup.sh"
     exit 1
   fi
 
+  if [[ "${auth_mode}" == "local-test" ]]; then
+    log "WARNING: AUTH_MODE=local-test is intended for CI/E2E only. Use AUTH_MODE=supabase in production."
+  elif [[ "${auth_mode}" == "supabase" ]]; then
+    log "Reminder: confirm supabase/migrations/001_init.sql has been applied to ${supabase_url} before first boot."
+  fi
   if [[ -z "${allowed_origins}" || "${allowed_origins}" == *"clause.example.com"* ]]; then
     log "WARNING: ALLOWED_ORIGINS is empty or still uses a placeholder ('${allowed_origins}'). Update ${ENV_FILE} before connecting Clause."
   fi
   if [[ -z "${admin_api_key}" ]]; then
-    log "WARNING: ADMIN_API_KEY is unset. Anyone able to reach https://${domain} can create nodes up to MAX_CONCURRENT_NODES."
+    log "WARNING: ADMIN_API_KEY is unset. /api/admin/nodes/:id/{extend,suspend} will return HTTP 503 until configured."
   fi
 
   log "Starting noid-cloud stack via Docker Compose..."

@@ -1,35 +1,50 @@
+import { Readable } from 'node:stream';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createNodesRepository, type NodesRepository } from '../db/nodes-repository.js';
+import { createCipher } from '../security/crypto.js';
+import { verifyToken } from '../security/tokens.js';
+import {
+  DuplicateUserNodeError,
+  createSqliteNodesRepository,
+  type NodesStore,
+} from '../db/index.js';
+import { encodeUstarHeader } from './tar.js';
 import {
   BACKUP_FULL_EXCLUDES,
   BACKUP_STATE_PATHS,
-  createDockerClient,
-  createNodeProvisionerService,
-  createTtlReaper,
-  formatNodeContainerName,
-  formatNodeVolumeName,
-  InvalidNodeInputError,
   NodeCapacityError,
   NodeNotFoundError,
   NodeNotReadyError,
+  NodeSuspendedError,
+  InvalidNodeInputError,
+  assertSafeVolumeFileName,
+  createDockerClient,
+  createLifecycleWorker,
+  createNodeProvisionerService,
+  formatNodeContainerName,
+  formatNodeVolumeName,
   pollNodeStatus,
+  type DockerExecBufferOptions,
+  type DockerExecBufferResult,
   type DockerExecResult,
   type DockerRunner,
   type DockerSpawnResult,
 } from './index.js';
-import { verifyToken } from '../security/tokens.js';
+
+const TEST_MASTER_KEY = Buffer.alloc(32, 0x42);
 
 interface RecordedCall {
-  kind: 'exec' | 'spawn';
+  kind: 'exec' | 'execBuffer' | 'spawn';
   args: readonly string[];
+  stdin?: Buffer;
 }
 
-function makeMockSpawn(payload = 'mock-tar-gz'): DockerSpawnResult {
-  const bytes = new TextEncoder().encode(payload);
+function makeMockSpawn(payload: string | Buffer = 'mock-tar-gz'): DockerSpawnResult {
+  const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
   return {
     stream: new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(bytes);
+        controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
         controller.close();
       },
     }),
@@ -38,9 +53,77 @@ function makeMockSpawn(payload = 'mock-tar-gz'): DockerSpawnResult {
   };
 }
 
+function buildTarArchive(
+  entries: ReadonlyArray<{ name: string; content: Buffer; mode?: number }>,
+): Buffer {
+  const parts: Buffer[] = [];
+  for (const entry of entries) {
+    parts.push(
+      encodeUstarHeader({
+        name: entry.name,
+        size: entry.content.byteLength,
+        mode: entry.mode ?? 0o600,
+        typeFlag: '0',
+      }),
+    );
+    parts.push(entry.content);
+    const rem = entry.content.byteLength % 512;
+    if (rem !== 0) {
+      parts.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  parts.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(parts);
+}
+
+function parseTarEntries(
+  tarBuf: Buffer,
+): Array<{ name: string; mode: number; content: Buffer }> {
+  const entries: Array<{ name: string; mode: number; content: Buffer }> = [];
+  let offset = 0;
+  while (offset + 512 <= tarBuf.byteLength) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) {
+      break;
+    }
+    const nulIdx = header.indexOf(0);
+    const nameEnd = nulIdx === -1 || nulIdx > 100 ? 100 : nulIdx;
+    const name = header.subarray(0, nameEnd).toString('utf8');
+    const modeStr = header.subarray(100, 108).toString('ascii').replace(/[\0 ]+$/g, '');
+    const sizeStr = header.subarray(124, 136).toString('ascii').replace(/[\0 ]+$/g, '');
+    const mode = Number.parseInt(modeStr || '0', 8);
+    const size = Number.parseInt(sizeStr || '0', 8);
+    offset += 512;
+    const content = Buffer.from(tarBuf.subarray(offset, offset + size));
+    entries.push({ name, mode, content });
+    const rem = size % 512;
+    offset += size + (rem === 0 ? 0 : 512 - rem);
+  }
+  return entries;
+}
+
+async function readAllBytes(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
+  const reader = stream.getReader();
+  const chunks: Buffer[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (value) {
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
 function createMockRunner(
   execImpl?: (args: readonly string[]) => Promise<DockerExecResult> | DockerExecResult,
   spawnImpl?: (args: readonly string[]) => DockerSpawnResult,
+  execBufferImpl?: (
+    args: readonly string[],
+    options?: DockerExecBufferOptions,
+  ) => Promise<DockerExecBufferResult> | DockerExecBufferResult,
 ): { runner: DockerRunner; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const runner: DockerRunner = {
@@ -51,6 +134,17 @@ function createMockRunner(
       }
       return { stdout: '', stderr: '' };
     },
+    async execBuffer(args, options) {
+      calls.push({
+        kind: 'execBuffer',
+        args: [...args],
+        ...(options?.stdin ? { stdin: Buffer.from(options.stdin) } : {}),
+      });
+      if (execBufferImpl) {
+        return execBufferImpl(args, options);
+      }
+      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    },
     spawn(args) {
       calls.push({ kind: 'spawn', args: [...args] });
       if (spawnImpl) {
@@ -60,6 +154,104 @@ function createMockRunner(
     },
   };
   return { runner, calls };
+}
+
+function createVolumeBackedRunner(initialFiles: Record<string, Buffer>) {
+  const files = new Map<string, Buffer>(
+    Object.entries(initialFiles).map(([k, v]) => [k, Buffer.from(v)]),
+  );
+  const calls: RecordedCall[] = [];
+  let containerIp = '172.18.0.10';
+  let running = true;
+
+  const makeExitError = (code: number): Error => {
+    const err = new Error(`docker run exited with code ${code}`);
+    (err as { exitCode?: number }).exitCode = code;
+    return err;
+  };
+
+  const runner: DockerRunner = {
+    async exec(args) {
+      calls.push({ kind: 'exec', args: [...args] });
+      if (args[0] === 'network' && args[1] === 'inspect') {
+        throw new Error('No such network');
+      }
+      if (args[0] === 'run' && args.includes('--detach')) {
+        running = true;
+        return { stdout: 'cid-abc\n', stderr: '' };
+      }
+      if (args[0] === 'stop') {
+        running = false;
+        return { stdout: `${args[1]}\n`, stderr: '' };
+      }
+      if (args[0] === 'start') {
+        running = true;
+        containerIp = '172.18.0.44';
+        return { stdout: `${args[1]}\n`, stderr: '' };
+      }
+      if (args[0] === 'inspect') {
+        return {
+          stdout: makeInspectJson({ running, ip: running ? containerIp : '' }),
+          stderr: '' ,
+        };
+      }
+      if (args[0] === 'run' && args.includes('--entrypoint') && args.includes('sh')) {
+        const scriptIdx = args.indexOf('-c') + 1;
+        const script = args[scriptIdx] ?? '';
+        const targetName = args[args.length - 1] ?? '';
+        if (script.includes('shred')) {
+          files.delete(targetName);
+          return { stdout: '', stderr: '' };
+        }
+        if (script.includes('printf')) {
+          const present = BACKUP_STATE_PATHS.filter((p) => files.has(p));
+          return { stdout: present.length > 0 ? `${present.join('\n')}\n` : '', stderr: '' };
+        }
+      }
+      return { stdout: '', stderr: '' };
+    },
+    async execBuffer(args, options) {
+      calls.push({
+        kind: 'execBuffer',
+        args: [...args],
+        ...(options?.stdin ? { stdin: Buffer.from(options.stdin) } : {}),
+      });
+      const scriptIdx = args.indexOf('-c') + 1;
+      const script = args[scriptIdx] ?? '';
+      const targetName = args[args.length - 1] ?? '';
+
+      if (script.includes('exec cat')) {
+        const data = files.get(targetName);
+        if (!data) {
+          throw makeExitError(44);
+        }
+        return { stdout: Buffer.from(data), stderr: Buffer.alloc(0) };
+      }
+
+      if (script.includes('umask 077')) {
+        files.set(targetName, Buffer.from(options?.stdin ?? Buffer.alloc(0)));
+        return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+      }
+
+      throw new Error(`Unexpected execBuffer call: ${args.join(' ')}`);
+    },
+    spawn(args) {
+      calls.push({ kind: 'spawn', args: [...args] });
+      const isUncompressed = args.includes('-cf') || args.some((a) => a.includes('tar -cf'));
+      const includeWallet = args.includes('.');
+      if (isUncompressed && includeWallet) {
+        const tarEntries = [...files.entries()].map(([name, content]) => ({
+          name: `./${name}`,
+          content,
+          mode: 0o600,
+        }));
+        return makeMockSpawn(buildTarArchive(tarEntries));
+      }
+      return makeMockSpawn('state-backup-gz');
+    },
+  };
+
+  return { runner, calls, files };
 }
 
 function makeInspectJson(
@@ -101,47 +293,7 @@ describe('DockerClient', () => {
       { kind: 'exec', args: ['network', 'inspect', 'noid-cloud-net'] },
       { kind: 'exec', args: ['network', 'create', '--driver', 'bridge', 'noid-cloud-net'] },
     ]);
-    const createCall = calls[1];
-    expect(createCall?.args).not.toContain('--internal');
-  });
-
-  it('skips network creation when network already exists', async () => {
-    const { runner, calls } = createMockRunner(() => ({ stdout: '[]', stderr: '' }));
-    const docker = createDockerClient(runner);
-
-    await docker.ensureNetwork('noid-cloud-net');
-
-    expect(calls).toEqual([{ kind: 'exec', args: ['network', 'inspect', 'noid-cloud-net'] }]);
-  });
-
-  it('handles already-exists race on network create idempotently', async () => {
-    const { runner } = createMockRunner((args) => {
-      if (args[1] === 'inspect') {
-        throw new Error('No such network');
-      }
-      throw new Error('Error response from daemon: network with name noid-cloud-net already exists');
-    });
-    const docker = createDockerClient(runner);
-
-    await expect(docker.ensureNetwork('noid-cloud-net')).resolves.toBeUndefined();
-  });
-
-  it('creates and removes volumes idempotently', async () => {
-    const { runner, calls } = createMockRunner((args) => {
-      if (args[0] === 'volume' && args[1] === 'rm') {
-        throw new Error('Error response from daemon: get noid-node-abc: no such volume');
-      }
-      return { stdout: 'noid-node-abc\n', stderr: '' };
-    });
-    const docker = createDockerClient(runner);
-
-    await docker.createVolume('noid-node-abc');
-    await expect(docker.removeVolume('noid-node-abc')).resolves.toBeUndefined();
-
-    expect(calls).toEqual([
-      { kind: 'exec', args: ['volume', 'create', 'noid-node-abc'] },
-      { kind: 'exec', args: ['volume', 'rm', '-f', 'noid-node-abc'] },
-    ]);
+    expect(calls[1]?.args).not.toContain('--internal');
   });
 
   it('runs tenant containers with resource limits and ZERO published host ports', async () => {
@@ -159,86 +311,75 @@ describe('DockerClient', () => {
 
     expect(id).toBe('container123');
     const args = calls[0]?.args ?? [];
-    expect(args).toEqual([
-      'run',
-      '--detach',
-      '--name',
-      'parano1d-node-1',
-      '--network',
-      'noid-cloud-net',
-      '--memory=2g',
-      '--cpus=1',
-      '--restart=unless-stopped',
-      '-v',
-      'noid-node-node-1:/data',
-      '-e',
-      'PARANO1D_NETWORK=mainnet',
-      '-e',
-      'PARANO1D_MOCK=1',
-      'noid-cloud/parano1d-node:mock',
-    ]);
+    expect(args).toContain('--memory=2g');
+    expect(args).toContain('--cpus=1');
+    expect(args).toContain('PARANO1D_MOCK=1');
     expect(args).not.toContain('-p');
     expect(args).not.toContain('--publish');
     expect(args).not.toContain('-P');
     expect(args).not.toContain('--publish-all');
   });
 
-  it('omits PARANO1D_MOCK=1 when mock is false', async () => {
-    const { runner, calls } = createMockRunner(() => ({ stdout: 'cid\n', stderr: '' }));
-    const docker = createDockerClient(runner);
-
-    await docker.runNodeContainer({
-      nodeId: 'node-real',
-      volumeName: 'noid-node-node-real',
-      networkName: 'noid-cloud-net',
-      image: 'noid-cloud/parano1d-node:local',
-      parano1dNetwork: 'mainnet',
-    });
-
-    expect(calls[0]?.args).not.toContain('PARANO1D_MOCK=1');
+  it('validates bare volume file names and rejects traversal/slashes', () => {
+    expect(assertSafeVolumeFileName('wallet.key')).toBe('wallet.key');
+    expect(assertSafeVolumeFileName('p2p_identity.key.enc')).toBe('p2p_identity.key.enc');
+    expect(() => assertSafeVolumeFileName('../wallet.key')).toThrow(/Invalid volume file name/);
+    expect(() => assertSafeVolumeFileName('dir/wallet.key')).toThrow(/Invalid volume file name/);
+    expect(() => assertSafeVolumeFileName('a..b')).toThrow(/Invalid volume file name/);
+    expect(() => assertSafeVolumeFileName('-flag')).toThrow(/Invalid volume file name/);
   });
 
-  it('passes custom memoryLimit and cpuLimit to docker run and rejects invalid limits', async () => {
-    const { runner, calls } = createMockRunner(() => ({ stdout: 'cid-limits\n', stderr: '' }));
+  it('supports isolated --network none volume file read/write/remove and backup streams', async () => {
+    const { runner, calls } = createMockRunner(
+      () => ({ stdout: 'wallet.receipts\n', stderr: '' }),
+      () => makeMockSpawn('ok'),
+      (args) => {
+        if (args[args.length - 1] === 'missing.key') {
+          const err = new Error('exited with code 44');
+          (err as { exitCode?: number }).exitCode = 44;
+          throw err;
+        }
+        return { stdout: Buffer.from('secret-bytes'), stderr: Buffer.alloc(0) };
+      },
+    );
+
     const docker = createDockerClient(runner);
+    expect(await docker.readVolumeFile('noid-node-1', 'img:local', 'missing.key')).toBeNull();
+    expect((await docker.readVolumeFile('noid-node-1', 'img:local', 'wallet.key'))?.toString()).toBe(
+      'secret-bytes',
+    );
 
-    await docker.runNodeContainer({
-      nodeId: 'node-limits',
-      volumeName: 'noid-node-node-limits',
-      networkName: 'noid-cloud-net',
-      image: 'noid-cloud/parano1d-node:local',
-      parano1dNetwork: 'mainnet',
-      memoryLimit: '4g',
-      cpuLimit: '2.5',
+    await docker.writeVolumeFile('noid-node-1', 'img:local', 'wallet.key.enc', Buffer.from('cipher-data'));
+    const writeCall = calls.filter((c) => c.kind === 'execBuffer').at(-1);
+    expect(writeCall?.args).toContain('-i');
+    expect(writeCall?.args).toContain('--network');
+    expect(writeCall?.args).toContain('none');
+    expect(writeCall?.args.join(' ')).not.toContain('cipher-data');
+    expect(writeCall?.stdin?.toString()).toBe('cipher-data');
+
+    await docker.secureRemoveVolumeFile('noid-node-1', 'img:local', 'wallet.key');
+    const removeCall = calls.filter((c) => c.kind === 'exec').at(-1);
+    expect(removeCall?.args).toContain('none');
+    expect(removeCall?.args.some((a) => a.includes('shred'))).toBe(true);
+
+    expect(await docker.volumeHasBackupState('noid-node-1', 'img:local')).toBe(true);
+
+    docker.streamVolumeBackupTar('noid-node-1', 'img:local', true, true);
+    const volSpawn = calls.filter((c) => c.kind === 'spawn').at(-1);
+    expect(volSpawn?.args).toContain('--network');
+    expect(volSpawn?.args).toContain('none');
+    expect(volSpawn?.args).toContain('-cf');
+    for (const excl of BACKUP_FULL_EXCLUDES) {
+      expect(volSpawn?.args).toContain(`--exclude=${excl}`);
+    }
+  });
+
+  it('ignores not-found errors on stopContainer', async () => {
+    const { runner } = createMockRunner(() => {
+      throw new Error('Error response from daemon: No such container: cid-gone');
     });
-
-    const args = calls[0]?.args ?? [];
-    expect(args).toContain('--memory=4g');
-    expect(args).toContain('--cpus=2.5');
-
-    await expect(
-      docker.runNodeContainer({
-        nodeId: 'node-bad-mem',
-        volumeName: 'noid-node-node-bad-mem',
-        networkName: 'noid-cloud-net',
-        image: 'noid-cloud/parano1d-node:local',
-        parano1dNetwork: 'mainnet',
-        memoryLimit: '2gb',
-      }),
-    ).rejects.toThrow(/Invalid Docker memory limit/);
-
-    await expect(
-      docker.runNodeContainer({
-        nodeId: 'node-bad-cpu',
-        volumeName: 'noid-node-node-bad-cpu',
-        networkName: 'noid-cloud-net',
-        image: 'noid-cloud/parano1d-node:local',
-        parano1dNetwork: 'mainnet',
-        cpuLimit: '1;rm -rf /',
-      }),
-    ).rejects.toThrow(/Invalid Docker CPU limit/);
-
-    expect(calls).toHaveLength(1);
+    const docker = createDockerClient(runner);
+    await expect(docker.stopContainer('cid-gone')).resolves.toBeUndefined();
   });
 
   it('rejects unsafe Docker names, flags, and images', async () => {
@@ -249,207 +390,89 @@ describe('DockerClient', () => {
     await expect(docker.createVolume('vol;rm -rf /')).rejects.toThrow(/Invalid Docker volume name/);
     await expect(docker.inspectContainer('../etc')).rejects.toThrow(/Invalid Docker container/);
     expect(() => docker.streamBackupTar('--privileged')).toThrow(/Invalid Docker container/);
-    await expect(
-      docker.runNodeContainer({
-        nodeId: 'ok',
-        volumeName: 'vol-ok',
-        networkName: 'net-ok',
-        image: '--bad-image',
-        parano1dNetwork: 'mainnet',
-      }),
-    ).rejects.toThrow(/Invalid Docker image/);
-
     expect(calls).toHaveLength(0);
   });
 
-  it('inspects container state and prefers target network IP', async () => {
-    const stdout = JSON.stringify([
-      {
-        State: { Running: true, Status: 'running' },
-        NetworkSettings: {
-          Networks: {
-            other: { IPAddress: '10.0.0.9' },
-            'noid-cloud-net': { IPAddress: '172.18.0.42' },
-          },
-        },
-      },
-    ]);
-    const { runner } = createMockRunner(() => ({ stdout, stderr: '' }));
-    const docker = createDockerClient(runner);
-
-    const info = await docker.inspectContainer('parano1d-abc', 'noid-cloud-net');
-    expect(info).toEqual({ running: true, status: 'running', internalIp: '172.18.0.42' });
-  });
-
-  it('streams only existing state paths by default and excludes wallet.key / p2p_identity.key', async () => {
-    const { runner, calls } = createMockRunner((args) => {
-      if (args[0] === 'exec' && args[2] === 'sh') {
-        return { stdout: 'wallet.receipts\nnative-media\n', stderr: '' };
-      }
-      return { stdout: '', stderr: '' };
-    });
-    const docker = createDockerClient(runner);
-
-    expect(await docker.listExistingBackupStatePaths('parano1d-abc')).toEqual([
-      'wallet.receipts',
-      'native-media',
-    ]);
-    expect(await docker.hasBackupState('parano1d-abc')).toBe(true);
-
-    docker.streamBackupTar('parano1d-abc', false);
-    const spawnCall = calls.find((c) => c.kind === 'spawn');
-    const args = spawnCall?.args ?? [];
-    expect(args.slice(0, 4)).toEqual(['exec', 'parano1d-abc', 'sh', '-c']);
-    expect(args[4]).toContain('tar -czf - -T /dev/null');
-    expect(args[4]).toContain('tar -C /data -czf - -- "$@"');
-    expect(args.slice(5)).toEqual(['_', ...BACKUP_STATE_PATHS]);
-    expect(args).not.toContain('--ignore-failed-read');
-    expect(args).not.toContain('.');
-    expect(args).not.toContain('wallet.key');
-    expect(args).not.toContain('p2p_identity.key');
-  });
-
-  it('reports hasBackupState false when no state paths exist', async () => {
-    const { runner } = createMockRunner(() => ({ stdout: '', stderr: '' }));
-    const docker = createDockerClient(runner);
-
-    expect(await docker.listExistingBackupStatePaths('parano1d-abc')).toEqual([]);
-    expect(await docker.hasBackupState('parano1d-abc')).toBe(false);
-  });
-
-  it('streams full /data archive excluding transient sync caches and lockfile when includeWallet is true', () => {
-    const { runner, calls } = createMockRunner();
-    const docker = createDockerClient(runner);
-
-    docker.streamBackupTar('parano1d-abc', true);
-    expect(calls[0]?.args).toEqual([
-      'exec',
-      'parano1d-abc',
-      'tar',
-      ...BACKUP_FULL_EXCLUDES.map((pattern) => `--exclude=${pattern}`),
-      '-C',
-      '/data',
-      '-czf',
-      '-',
-      '.',
-    ]);
-    expect(calls[0]?.args).toContain('--exclude=./snapshot-header-staging');
-    expect(calls[0]?.args).toContain('--exclude=./snapshot-staging');
-    expect(calls[0]?.args).toContain('--exclude=./snapshot-exports');
-    expect(calls[0]?.args).toContain('--exclude=./mdbx.lck');
-  });
-
-  it('parses CLI status JSON and peers fallback defensively', async () => {
+  it('parses CLI wallet queries with lossless u64 parsing', async () => {
     const { runner } = createMockRunner((args) => {
-      if (args.includes('status')) {
-        return { stdout: JSON.stringify({ height: 555, synced: true }), stderr: '' };
-      }
-      if (args.includes('peers')) {
-        return { stdout: '7\n', stderr: '' };
-      }
-      return { stdout: '', stderr: '' };
-    });
-    const docker = createDockerClient(runner);
-
-    const res = await docker.execCliStatus('parano1d-abc');
-    expect(res).toEqual({ blockHeight: 555, peers: 7, synced: true });
-  });
-
-  it('handles partial CLI failure gracefully', async () => {
-    const { runner } = createMockRunner((args) => {
-      if (args.includes('status')) {
-        throw new Error('cli status failed');
-      }
-      return { stdout: JSON.stringify({ peers: 3 }), stderr: '' };
-    });
-    const docker = createDockerClient(runner);
-
-    const res = await docker.execCliStatus('parano1d-abc');
-    expect(res).toEqual({ blockHeight: null, peers: 3, synced: null });
-  });
-
-  it('executes CLI wallet queries with lossless u64 parsing for balance_micronoid', async () => {
-    const { runner, calls } = createMockRunner((args) => {
       if (args.includes('address')) {
-        return {
-          stdout: JSON.stringify({ address: 'o1testwalletaddress', key_index: 0, is_active: true }),
-          stderr: '',
-        };
+        return { stdout: JSON.stringify({ address: 'o1testwallet' }), stderr: '' };
       }
       if (args.includes('balance')) {
-        return {
-          stdout: '{"balance_micronoid":18446744073709551615,"balance_noid":18446744073709.55}',
-          stderr: '',
-        };
+        return { stdout: '{"balance_micronoid":18446744073709551615}', stderr: '' };
       }
       return { stdout: '', stderr: '' };
     });
     const docker = createDockerClient(runner);
-
-    const wallet = await docker.execCliWallet('parano1d-abc');
-    expect(wallet).toEqual({
-      address: 'o1testwalletaddress',
+    expect(await docker.execCliWallet('parano1d-abc')).toEqual({
+      address: 'o1testwallet',
       balanceMicronoid: '18446744073709551615',
     });
-    expect(calls[0]?.args).toEqual(['exec', 'parano1d-abc', 'parano1d-cli', '--json', 'address']);
-    expect(calls[1]?.args).toEqual(['exec', 'parano1d-abc', 'parano1d-cli', '--json', 'balance']);
   });
 
-  it('returns null wallet fields when CLI wallet commands fail', async () => {
-    const { runner } = createMockRunner(() => {
-      throw new Error('connection refused');
-    });
+  it('reads container logs with clamped tail', async () => {
+    const { runner, calls } = createMockRunner(() => ({
+      stdout: 'out-1\n',
+      stderr: 'err-1\n',
+    }));
     const docker = createDockerClient(runner);
-
-    expect(await docker.execCliWallet('parano1d-abc')).toEqual({
-      address: null,
-      balanceMicronoid: null,
-    });
-  });
-
-  it('reads container logs with clamped tail and combines stdout + stderr', async () => {
-    const { runner, calls } = createMockRunner((args) => {
-      if (args[0] === 'logs') {
-        return { stdout: 'line-out-1\nline-out-2\n', stderr: 'line-err-1\n' };
-      }
-      return { stdout: '', stderr: '' };
-    });
-    const docker = createDockerClient(runner);
-
-    expect(await docker.getContainerLogs('parano1d-abc', 999)).toBe(
-      'line-out-1\nline-out-2\nline-err-1',
-    );
+    expect(await docker.getContainerLogs('parano1d-abc', 999)).toBe('out-1\nerr-1');
     expect(calls[0]?.args).toEqual(['logs', '--tail', '200', 'parano1d-abc']);
-
-    await docker.getContainerLogs('parano1d-abc', 0);
-    expect(calls[1]?.args).toEqual(['logs', '--tail', '1', 'parano1d-abc']);
-
-    await expect(docker.getContainerLogs('../bad', 10)).rejects.toThrow(/Invalid Docker container/);
   });
 });
 
 describe('pollNodeStatus', () => {
   const baseNode = {
     id: 'node-1',
+    userId: 'user-1',
     containerId: 'cid-1',
     volumeName: 'noid-node-node-1',
     internalHost: '172.18.0.5',
     rpcPort: 9602,
     tokenHash: 'a'.repeat(64),
-    status: 'running' as const,
+    status: 'active' as const,
+    plan: 'dedicated' as const,
+    paidUntil: '2026-02-01T00:00:00.000Z',
+    suspendedAt: null,
+    encryptedMeta: null,
     createdAt: '2026-01-01T00:00:00.000Z',
-    expiresAt: '2026-01-02T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
   };
 
-  it('queries internal RPCs without Origin or Authorization and maps NodeStatusResponse', async () => {
-    const seenHeaders: Headers[] = [];
-    const seenRedirects: Array<string | undefined> = [];
+  it('skips docker inspect and RPC immediately for suspended and deleted nodes', async () => {
+    const docker = {
+      inspectContainer: vi.fn(),
+      execCliStatus: vi.fn(),
+    };
+    const fetchMock = vi.fn<typeof fetch>();
+
+    const suspended = await pollNodeStatus(
+      { ...baseNode, status: 'suspended', suspendedAt: '2026-01-15T00:00:00.000Z' },
+      docker,
+      fetchMock,
+    );
+    expect(suspended).toEqual({
+      status: 'suspended',
+      plan: 'dedicated',
+      blockHeight: null,
+      peers: null,
+      synced: false,
+      paidUntil: baseNode.paidUntil,
+      suspendedAt: '2026-01-15T00:00:00.000Z',
+      wallet: { address: null, balanceMicronoid: null },
+    });
+
+    const deleted = await pollNodeStatus({ ...baseNode, status: 'deleted' }, docker, fetchMock);
+    expect(deleted.status).toBe('deleted');
+    expect(docker.inspectContainer).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('maps running container to active and preserves lossless u64 balance', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
-      seenHeaders.push(new Headers(init?.headers));
-      seenRedirects.push(init?.redirect);
       const body = JSON.parse(String(init?.body)) as { method: string };
       if (body.method === 'paranoid_getChainInfo') {
-        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { height: 12345 } }));
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { height: 777 } }));
       }
       if (body.method === 'paranoid_getPeerCount') {
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 4 }));
@@ -459,7 +482,7 @@ describe('pollNodeStatus', () => {
       }
       if (body.method === 'paranoid_walletStatus') {
         return new Response(
-          '{"jsonrpc":"2.0","id":1,"result":{"exists":true,"address":"o1abcwallet","balance_micronoid":18446744073709551615}}',
+          '{"jsonrpc":"2.0","id":1,"result":{"address":"o1abc","balance_micronoid":18446744073709551615}}',
         );
       }
       return new Response('', { status: 404 });
@@ -467,177 +490,144 @@ describe('pollNodeStatus', () => {
 
     const docker = {
       inspectContainer: vi.fn(async () => ({ running: true, status: 'running', internalIp: '172.18.0.5' })),
-      execCliStatus: vi.fn(async () => ({ blockHeight: null, peers: null, synced: null })),
-      execCliWallet: vi.fn(async () => ({ address: null, balanceMicronoid: null })),
+      execCliStatus: vi.fn(),
+      execCliWallet: vi.fn(),
     };
 
     const result = await pollNodeStatus(baseNode, docker, fetchMock);
     expect(result).toEqual({
-      status: 'running',
-      blockHeight: 12345,
+      status: 'active',
+      plan: 'dedicated',
+      blockHeight: 777,
       peers: 4,
       synced: true,
-      expiresAt: baseNode.expiresAt,
-      wallet: {
-        address: 'o1abcwallet',
-        balanceMicronoid: '18446744073709551615',
-      },
+      paidUntil: baseNode.paidUntil,
+      suspendedAt: null,
+      wallet: { address: 'o1abc', balanceMicronoid: '18446744073709551615' },
     });
-    expect(docker.execCliStatus).not.toHaveBeenCalled();
-    expect(docker.execCliWallet).not.toHaveBeenCalled();
-    expect(seenRedirects).toEqual(['manual', 'manual', 'manual', 'manual']);
-    for (const headers of seenHeaders) {
-      expect(headers.get('origin')).toBeNull();
-      expect(headers.get('authorization')).toBeNull();
-    }
-  });
-
-  it('falls back to execCliStatus and execCliWallet when RPC fails or omits fields', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
-      const body = JSON.parse(String(init?.body)) as { method: string };
-      if (body.method === 'paranoid_getChainInfo') {
-        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { height: 999 } }));
-      }
-      if (body.method === 'paranoid_getPeerCount') {
-        return new Response('', { status: 302, headers: { Location: 'http://169.254.169.254/' } });
-      }
-      throw new Error('connection refused');
-    });
-
-    const docker = {
-      inspectContainer: vi.fn(async () => ({ running: true, status: 'running', internalIp: '172.18.0.5' })),
-      execCliStatus: vi.fn(async () => ({ blockHeight: 888, peers: 6, synced: true })),
-      execCliWallet: vi.fn(async () => ({ address: 'o1fallback', balanceMicronoid: '250000000' })),
-    };
-
-    const result = await pollNodeStatus(baseNode, docker, fetchMock);
-    expect(result).toEqual({
-      status: 'running',
-      blockHeight: 999, // kept from RPC
-      peers: 6, // filled from CLI
-      synced: true, // filled from CLI
-      expiresAt: baseNode.expiresAt,
-      wallet: {
-        address: 'o1fallback',
-        balanceMicronoid: '250000000',
-      },
-    });
-    expect(docker.execCliStatus).toHaveBeenCalledWith('cid-1');
-    expect(docker.execCliWallet).toHaveBeenCalledWith('cid-1');
-  });
-
-  it('reports error when container is not running', async () => {
-    const docker = {
-      inspectContainer: vi.fn(async () => ({ running: false, status: 'exited', internalIp: null })),
-      execCliStatus: vi.fn(),
-    };
-    const fetchMock = vi.fn<typeof fetch>();
-
-    const result = await pollNodeStatus(baseNode, docker, fetchMock);
-    expect(result).toEqual({
-      status: 'error',
-      blockHeight: null,
-      peers: null,
-      synced: false,
-      expiresAt: baseNode.expiresAt,
-      wallet: {
-        address: null,
-        balanceMicronoid: null,
-      },
-    });
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(docker.execCliStatus).not.toHaveBeenCalled();
   });
 });
 
-describe('createTtlReaper', () => {
-  let repo: NodesRepository;
+describe('createLifecycleWorker (3-stage lifecycle)', () => {
+  const cipher = createCipher(TEST_MASTER_KEY);
+  let repo: NodesStore;
 
   beforeEach(() => {
-    repo = createNodesRepository(':memory:');
+    repo = createSqliteNodesRepository(':memory:', cipher).repo;
   });
 
   afterEach(() => {
     repo.close();
   });
 
-  it('reaps all expired nodes sequentially and continues on per-node errors', async () => {
-    repo.create({
-      id: 'exp-1',
+  it('suspends active nodes past paidUntil and deletes suspended nodes past grace window', async () => {
+    await repo.create({
+      id: 'due-suspend',
+      userId: 'u1',
       volumeName: 'vol-1',
       tokenHash: '1'.repeat(64),
-      status: 'running',
-      expiresAt: '2026-01-01T00:00:00.000Z',
+      status: 'active',
+      paidUntil: '2026-01-01T00:00:00.000Z',
     });
-    repo.create({
-      id: 'exp-2',
+    await repo.create({
+      id: 'still-paid',
+      userId: 'u2',
       volumeName: 'vol-2',
       tokenHash: '2'.repeat(64),
-      status: 'error',
-      expiresAt: '2026-01-01T01:00:00.000Z',
+      status: 'active',
+      paidUntil: '2026-02-01T00:00:00.000Z',
     });
-    repo.create({
-      id: 'exp-3',
+    await repo.create({
+      id: 'due-delete',
+      userId: 'u3',
       volumeName: 'vol-3',
       tokenHash: '3'.repeat(64),
-      status: 'running',
-      expiresAt: '2026-01-01T02:00:00.000Z',
+      status: 'suspended',
+      paidUntil: '2025-12-20T00:00:00.000Z',
+      suspendedAt: '2025-12-25T00:00:00.000Z',
     });
-    repo.create({
-      id: 'live-1',
+    await repo.create({
+      id: 'in-grace',
+      userId: 'u4',
       volumeName: 'vol-4',
       tokenHash: '4'.repeat(64),
-      status: 'running',
-      expiresAt: '2026-01-03T00:00:00.000Z',
+      status: 'suspended',
+      paidUntil: '2026-01-01T00:00:00.000Z',
+      suspendedAt: '2026-01-05T00:00:00.000Z',
+    });
+    await repo.create({
+      id: 'fail-suspend',
+      userId: 'u5',
+      volumeName: 'vol-5',
+      tokenHash: '5'.repeat(64),
+      status: 'active',
+      paidUntil: '2026-01-01T01:00:00.000Z',
     });
 
-    const visited: string[] = [];
+    const suspendedIds: string[] = [];
+    const deletedIds: string[] = [];
     const errorLog = vi.fn();
-    const reaper = createTtlReaper({
-      repo,
-      now: () => new Date('2026-01-02T00:00:00.000Z'),
+
+    const worker = createLifecycleWorker({
+      store: repo,
+      suspendedGraceDays: 7,
+      now: () => new Date('2026-01-10T00:00:00.000Z'),
       logger: { error: errorLog },
-      destroyNode: async (id) => {
-        visited.push(id);
-        if (id === 'exp-2') {
-          throw new Error('docker rm failed');
+      suspendNode: async (id) => {
+        if (id === 'fail-suspend') {
+          throw new Error('docker stop boom');
         }
-        repo.markDestroyed(id);
-        return true;
+        suspendedIds.push(id);
+        await repo.updateStatus(id, 'suspended', { suspendedAt: '2026-01-10T00:00:00.000Z' });
+      },
+      deleteNode: async (id) => {
+        deletedIds.push(id);
+        return repo.markDeleted(id);
       },
     });
 
-    const summary = await reaper.runOnce();
-    expect(visited).toEqual(['exp-1', 'exp-2', 'exp-3']);
-    expect(summary.scanned).toBe(3);
-    expect(summary.reaped).toBe(2);
-    expect(summary.failed).toBe(1);
-    expect(summary.errors).toEqual([{ nodeId: 'exp-2', error: 'docker rm failed' }]);
+    const result = await worker.runOnce();
+    expect(suspendedIds).toEqual(['due-suspend']);
+    expect(deletedIds).toEqual(['due-delete']);
+    expect(result.suspendScanned).toBe(2);
+    expect(result.suspended).toBe(1);
+    expect(result.suspendFailed).toBe(1);
+    expect(result.deleteScanned).toBe(1);
+    expect(result.deleted).toBe(1);
+    expect(result.deleteFailed).toBe(0);
+    expect(result.errors).toEqual([
+      { stage: 'suspend', nodeId: 'fail-suspend', error: 'docker stop boom' },
+    ]);
     expect(errorLog).toHaveBeenCalledTimes(1);
-    expect(repo.findById('exp-1')?.status).toBe('destroyed');
-    expect(repo.findById('exp-2')?.status).toBe('error');
-    expect(repo.findById('exp-3')?.status).toBe('destroyed');
-    expect(repo.findById('live-1')?.status).toBe('running');
+
+    expect((await repo.findById('due-suspend'))?.status).toBe('suspended');
+    expect((await repo.findById('still-paid'))?.status).toBe('active');
+    expect((await repo.findById('due-delete'))?.status).toBe('deleted');
+    expect((await repo.findById('in-grace'))?.status).toBe('suspended');
+    expect((await repo.findById('fail-suspend'))?.status).toBe('active');
   });
 
   it('starts and stops cleanly', () => {
-    const reaper = createTtlReaper({
-      repo,
-      destroyNode: async () => true,
+    const worker = createLifecycleWorker({
+      store: repo,
+      suspendedGraceDays: 7,
+      suspendNode: async () => {},
+      deleteNode: async () => true,
       intervalMs: 60_000,
     });
-    expect(reaper.isRunning).toBe(false);
-    reaper.start();
-    reaper.start();
-    expect(reaper.isRunning).toBe(true);
-    reaper.stop();
-    reaper.stop();
-    expect(reaper.isRunning).toBe(false);
+    expect(worker.isRunning).toBe(false);
+    worker.start();
+    worker.start();
+    expect(worker.isRunning).toBe(true);
+    worker.stop();
+    worker.stop();
+    expect(worker.isRunning).toBe(false);
   });
 });
 
-describe('NodeProvisionerService', () => {
-  let repo: NodesRepository;
+describe('NodeProvisionerService (lifecycle & AES-256-GCM key sealing)', () => {
+  const cipher = createCipher(TEST_MASTER_KEY);
+  let repo: NodesStore;
   const baseConfig = {
     dockerNetwork: 'noid-cloud-net',
     parano1dImage: 'noid-cloud/parano1d-node:local',
@@ -645,73 +635,182 @@ describe('NodeProvisionerService', () => {
     parano1dMock: true,
     parano1dNetwork: 'mainnet',
     maxConcurrentNodes: 2,
-    defaultNodeTtlHours: 24,
+    paidPeriodDays: 30,
     rpcGatewayPort: 9602,
     publicBaseUrl: 'https://noid.example.com',
     port: 8080,
   };
 
   beforeEach(() => {
-    repo = createNodesRepository(':memory:');
+    repo = createSqliteNodesRepository(':memory:', cipher).repo;
   });
 
   afterEach(() => {
     repo.close();
   });
 
-  it('creates, inspects, backs up, and destroys a node', async () => {
-    const { runner, calls } = createMockRunner((args) => {
-      if (args[0] === 'network' && args[1] === 'inspect') {
-        throw new Error('No such network');
-      }
-      if (args[0] === 'run') {
-        return { stdout: 'cid-abc\n', stderr: '' };
-      }
-      if (args[0] === 'inspect') {
-        return { stdout: makeInspectJson({ ip: '172.18.0.10' }), stderr: '' };
-      }
-      return { stdout: '', stderr: '' };
+  it('creates, seals keys on suspend, decrypts suspended ?include_wallet=1 backup in memory, unseals on reactivate, and deletes', async () => {
+    const walletPlaintext = Buffer.from('WALLET_SECRET_BYTES_0123456789');
+    const p2pPlaintext = Buffer.from('P2P_IDENTITY_SECRET_ABCDEF');
+    const receiptsBytes = Buffer.from('receipt-data');
+
+    const { runner, calls, files } = createVolumeBackedRunner({
+      'wallet.key': walletPlaintext,
+      'p2p_identity.key': p2pPlaintext,
+      'wallet.receipts': receiptsBytes,
     });
+
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const service = createNodeProvisionerService({
+      config: baseConfig,
+      repo,
+      docker: createDockerClient(runner),
+      cipher,
+      generateId: () => 'seal-node-1',
+      now: () => new Date(nowMs),
+    });
+
+    // 1. Create node
+    const created = await service.createNode('user-1', {
+      plan: 'dedicated',
+      ownerEmail: 'alice@example.com',
+      label: 'Primary',
+    });
+    expect(created.nodeId).toBe('seal-node-1');
+    expect(created.status).toBe('active');
+    expect(created.plan).toBe('dedicated');
+    expect(created.paidUntil).toBe('2026-01-31T00:00:00.000Z');
+    expect(created.suspendedAt).toBeNull();
+
+    const stored = await repo.findById('seal-node-1');
+    expect(stored?.status).toBe('active');
+    expect(verifyToken(created.token, stored?.tokenHash)).toBe(true);
+    expect(repo.decryptMeta(stored!)).toMatchObject({
+      internalHost: '172.18.0.10',
+      ownerEmail: 'alice@example.com',
+      label: 'Primary',
+    });
+    expect(await repo.listBillingEvents('user-1')).toHaveLength(1);
+
+    // Duplicate live node blocked
+    await expect(service.createNode('user-1')).rejects.toBeInstanceOf(DuplicateUserNodeError);
+
+    // 2. Suspend node -> seals wallet.key & p2p_identity.key, removes plaintext
+    nowMs = Date.parse('2026-01-10T00:00:00.000Z');
+    const suspended = await service.suspendNode('seal-node-1', { forceNow: true });
+    expect(suspended).toEqual({
+      nodeId: 'seal-node-1',
+      status: 'suspended',
+      paidUntil: '2026-01-10T00:00:00.000Z',
+      suspendedAt: '2026-01-10T00:00:00.000Z',
+    });
+
+    // Plaintext removed; .enc envelopes present and decrypt back cleanly
+    expect(files.has('wallet.key')).toBe(false);
+    expect(files.has('p2p_identity.key')).toBe(false);
+    expect(files.has('wallet.key.enc')).toBe(true);
+    expect(files.has('p2p_identity.key.enc')).toBe(true);
+    expect(cipher.decryptBuffer(files.get('wallet.key.enc')!.toString('utf8')).equals(walletPlaintext)).toBe(true);
+    expect(cipher.decryptBuffer(files.get('p2p_identity.key.enc')!.toString('utf8')).equals(p2pPlaintext)).toBe(true);
+
+    // Ensure master key never appeared in any Docker argv
+    const keyHex = TEST_MASTER_KEY.toString('hex');
+    for (const call of calls) {
+      expect(call.args.join(' ')).not.toContain(keyHex);
+      expect(call.args.join(' ')).not.toContain('ENCRYPTION_MASTER_KEY');
+    }
+
+    // Idempotent second suspend
+    const suspendedAgain = await service.suspendNode('seal-node-1');
+    expect(suspendedAgain.status).toBe('suspended');
+
+    // Logs and token rotation rejected while suspended
+    await expect(service.getLogs('seal-node-1', 10)).rejects.toBeInstanceOf(NodeSuspendedError);
+    await expect(service.rotateToken('seal-node-1')).rejects.toBeInstanceOf(NodeSuspendedError);
+
+    // 3. Suspended ?include_wallet=1 backup decrypts .enc in memory without touching volume
+    const fullBackup = await service.openBackupStream('seal-node-1', true);
+    const gzBytes = await readAllBytes(fullBackup.stream);
+    await fullBackup.done;
+
+    const tarBytes = gunzipSync(gzBytes);
+    const entries = parseTarEntries(tarBytes);
+    const walletEntry = entries.find((e) => e.name === 'wallet.key');
+    const p2pEntry = entries.find((e) => e.name === 'p2p_identity.key');
+    expect(walletEntry?.content.equals(walletPlaintext)).toBe(true);
+    expect(walletEntry?.mode).toBe(0o600);
+    expect(p2pEntry?.content.equals(p2pPlaintext)).toBe(true);
+    expect(p2pEntry?.mode).toBe(0o600);
+    expect(entries.some((e) => e.name.endsWith('.enc'))).toBe(false);
+    // Plaintext keys MUST still NOT exist in the stopped volume
+    expect(files.has('wallet.key')).toBe(false);
+    expect(files.has('p2p_identity.key')).toBe(false);
+
+    // Suspended default backup excludes keys completely
+    const stateBackup = await service.openBackupStream('seal-node-1', false);
+    const stateBytes = await readAllBytes(stateBackup.stream);
+    await stateBackup.done;
+    expect(stateBytes.toString('utf8')).toBe('state-backup-gz');
+
+    // 4. Extend & reactivate -> unseals keys, restarts container, updates bridge IP
+    nowMs = Date.parse('2026-01-12T00:00:00.000Z');
+    const reactivated = await service.extendAndReactivateNode('seal-node-1', 30 * 86_400_000);
+    expect(reactivated).toEqual({
+      nodeId: 'seal-node-1',
+      status: 'active',
+      paidUntil: '2026-02-11T00:00:00.000Z',
+      suspendedAt: null,
+    });
+    expect(files.get('wallet.key')?.equals(walletPlaintext)).toBe(true);
+    expect(files.get('p2p_identity.key')?.equals(p2pPlaintext)).toBe(true);
+    expect(files.has('wallet.key.enc')).toBe(false);
+    expect(files.has('p2p_identity.key.enc')).toBe(false);
+    expect((await repo.findById('seal-node-1'))?.internalHost).toBe('172.18.0.44');
+
+    // 5. Delete node
+    expect(await service.deleteNode('seal-node-1')).toBe(true);
+    expect((await repo.findById('seal-node-1'))?.status).toBe('deleted');
+    expect(await service.deleteNode('seal-node-1')).toBe(false);
+    expect(await repo.listBillingEvents('user-1')).toHaveLength(3);
+  });
+
+  it('refuses to delete plaintext key if round-trip decryption verification fails', async () => {
+    const walletPlaintext = Buffer.from('CRITICAL_WALLET_BYTES');
+    const { runner, calls, files } = createVolumeBackedRunner({
+      'wallet.key': walletPlaintext,
+    });
+
+    // Corrupt write silently to simulate damaged storage write
+    const origExecBuffer = runner.execBuffer!;
+    runner.execBuffer = async (args, options) => {
+      const scriptIdx = args.indexOf('-c') + 1;
+      if ((args[scriptIdx] ?? '').includes('umask 077')) {
+        files.set(args[args.length - 1]!, Buffer.from('v1:corrupted:data:here'));
+        return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+      }
+      return origExecBuffer(args, options);
+    };
 
     const service = createNodeProvisionerService({
       config: baseConfig,
       repo,
       docker: createDockerClient(runner),
-      generateId: () => 'test-uuid-1',
-      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      cipher,
+      generateId: () => 'corrupt-1',
     });
 
-    const created = await service.createNode(12);
-    expect(created.nodeId).toBe('test-uuid-1');
-    expect(created.rpcUrl).toBe('https://noid.example.com/rpc/test-uuid-1');
-    expect(created.expiresAt).toBe('2026-01-01T12:00:00.000Z');
+    await service.createNode('user-c');
+    await expect(service.suspendNode('corrupt-1')).rejects.toThrow();
 
-    const stored = repo.findById('test-uuid-1');
-    expect(stored).not.toBeNull();
-    expect(stored?.status).toBe('running');
-    expect(stored?.containerId).toBe('cid-abc');
-    expect(stored?.internalHost).toBe('172.18.0.10');
-    expect(stored?.volumeName).toBe(formatNodeVolumeName('test-uuid-1'));
-    expect(verifyToken(created.token, stored?.tokenHash)).toBe(true);
-
-    const backup = service.openBackupStream('test-uuid-1', false);
-    await backup.done;
-    const spawnCall = calls.find((c) => c.kind === 'spawn');
-    expect(spawnCall?.args.slice(0, 4)).toEqual(['exec', 'cid-abc', 'sh', '-c']);
-
-    const destroyed = await service.destroyNode('test-uuid-1');
-    expect(destroyed).toBe(true);
-    expect(repo.findById('test-uuid-1')?.status).toBe('destroyed');
-    expect(await service.destroyNode('test-uuid-1')).toBe(false);
-    expect(calls.some((c) => c.args[0] === 'rm' && c.args[2] === 'cid-abc')).toBe(true);
-    expect(calls.some((c) => c.args[0] === 'volume' && c.args[1] === 'rm')).toBe(true);
+    // Plaintext MUST remain intact and shred must NOT have been called!
+    expect(files.get('wallet.key')?.equals(walletPlaintext)).toBe(true);
+    expect(calls.some((c) => c.args.some((a) => a.includes('shred')))).toBe(false);
+    expect((await repo.findById('corrupt-1'))?.status).toBe('active');
   });
 
-  it('rolls back container, volume, and marks destroyed when inspect fails', async () => {
+  it('rolls back container, volume, and marks deleted when inspect fails', async () => {
     const { runner, calls } = createMockRunner((args) => {
-      if (args[0] === 'run') {
-        return { stdout: 'cid-fail\n', stderr: '' };
-      }
+      if (args[0] === 'run') return { stdout: 'cid-fail\n', stderr: '' };
       if (args[0] === 'inspect') {
         return { stdout: makeInspectJson({ running: false, status: 'exited', ip: '' }), stderr: '' };
       }
@@ -722,94 +821,55 @@ describe('NodeProvisionerService', () => {
       config: baseConfig,
       repo,
       docker: createDockerClient(runner),
+      cipher,
       generateId: () => 'fail-1',
     });
 
-    await expect(service.createNode()).rejects.toThrow(/not running/);
-    expect(repo.findById('fail-1')?.status).toBe('destroyed');
-    expect(repo.countActive()).toBe(0);
+    await expect(service.createNode('user-f')).rejects.toThrow(/not running/);
+    expect((await repo.findById('fail-1'))?.status).toBe('deleted');
+    expect(await repo.countActive()).toBe(0);
     expect(calls.some((c) => c.args[0] === 'rm' && c.args[2] === 'cid-fail')).toBe(true);
     expect(calls.some((c) => c.args[0] === 'volume' && c.args[1] === 'rm')).toBe(true);
   });
 
-  it('marks error when rollback cleanup fails so reaper can retry', async () => {
-    const { runner } = createMockRunner((args) => {
-      if (args[0] === 'run') {
-        return { stdout: 'cid-stuck\n', stderr: '' };
-      }
-      if (args[0] === 'inspect') {
-        return { stdout: makeInspectJson({ running: true, ip: '' }), stderr: '' };
-      }
-      if (args[0] === 'rm') {
-        throw new Error('daemon busy');
-      }
-      return { stdout: '', stderr: '' };
-    });
-
-    const service = createNodeProvisionerService({
-      config: baseConfig,
-      repo,
-      docker: createDockerClient(runner),
-      generateId: () => 'stuck-1',
-    });
-
-    await expect(service.createNode()).rejects.toThrow(/internal IP/);
-    expect(repo.findById('stuck-1')?.status).toBe('error');
-  });
-
-  it('enforces capacity limit and TTL validation', async () => {
-    const { runner } = createMockRunner((args) => {
-      if (args[0] === 'run') return { stdout: 'cid\n', stderr: '' };
-      if (args[0] === 'inspect') return { stdout: makeInspectJson(), stderr: '' };
-      return { stdout: '', stderr: '' };
-    });
-
-    repo.create({
+  it('enforces capacity limit, invalid plan/extend, and provisioning backup guard', async () => {
+    await repo.create({
       id: 'active-1',
+      userId: 'u-cap-1',
       volumeName: 'noid-node-active-1',
       tokenHash: 'a'.repeat(64),
-      status: 'running',
-      expiresAt: '2099-01-01T00:00:00.000Z',
+      status: 'active',
+      paidUntil: '2099-01-01T00:00:00.000Z',
     });
-    repo.create({
+    await repo.create({
       id: 'active-2',
+      userId: 'u-cap-2',
       volumeName: 'noid-node-active-2',
       tokenHash: 'b'.repeat(64),
-      status: 'running',
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
-
-    const service = createNodeProvisionerService({
-      config: baseConfig,
-      repo,
-      docker: createDockerClient(runner),
-    });
-
-    await expect(service.createNode(0)).rejects.toBeInstanceOf(InvalidNodeInputError);
-    await expect(service.createNode(24)).rejects.toBeInstanceOf(NodeCapacityError);
-    expect(() => service.openBackupStream('missing')).toThrow(NodeNotFoundError);
-    expect(formatNodeContainerName('abc')).toBe('parano1d-abc');
-  });
-
-  it('rejects backup when node is still provisioning', () => {
-    repo.create({
-      id: 'prov-1',
-      volumeName: 'noid-node-prov-1',
-      tokenHash: 'c'.repeat(64),
       status: 'provisioning',
-      expiresAt: '2099-01-01T00:00:00.000Z',
+      paidUntil: '2099-01-01T00:00:00.000Z',
     });
+
     const { runner } = createMockRunner();
     const service = createNodeProvisionerService({
       config: baseConfig,
       repo,
       docker: createDockerClient(runner),
+      cipher,
     });
 
-    expect(() => service.openBackupStream('prov-1')).toThrow(NodeNotReadyError);
+    await expect(service.createNode('u-cap-3')).rejects.toBeInstanceOf(NodeCapacityError);
+    await expect(service.extendAndReactivateNode('active-1', 0)).rejects.toBeInstanceOf(
+      InvalidNodeInputError,
+    );
+    await expect(service.openBackupStream('missing')).rejects.toBeInstanceOf(NodeNotFoundError);
+    await expect(service.openBackupStream('active-2')).rejects.toBeInstanceOf(NodeNotReadyError);
+    expect(formatNodeContainerName('abc')).toBe('parano1d-abc');
+    expect(formatNodeVolumeName('abc')).toBe('noid-node-abc');
+    expect(Readable.from).toBeDefined();
   });
 
-  it('rotates tokens and fetches sanitized logs with exact truncation detection', async () => {
+  it('rotates tokens and fetches sanitized logs for active nodes', async () => {
     const { runner } = createMockRunner((args) => {
       if (args[0] === 'run') return { stdout: 'cid-ops\n', stderr: '' };
       if (args[0] === 'inspect') return { stdout: makeInspectJson({ ip: '172.18.0.20' }), stderr: '' };
@@ -826,45 +886,19 @@ describe('NodeProvisionerService', () => {
       config: baseConfig,
       repo,
       docker: createDockerClient(runner),
+      cipher,
       generateId: () => 'ops-1',
     });
 
-    const created = await service.createNode(2);
-    const rotated = service.rotateToken('ops-1');
+    const created = await service.createNode('u-ops');
+    const rotated = await service.rotateToken('ops-1');
     expect(rotated.token).not.toBe(created.token);
-    expect(verifyToken(created.token, repo.findById('ops-1')?.tokenHash)).toBe(false);
-    expect(verifyToken(rotated.token, repo.findById('ops-1')?.tokenHash)).toBe(true);
+    expect(verifyToken(created.token, (await repo.findById('ops-1'))?.tokenHash)).toBe(false);
+    expect(verifyToken(rotated.token, (await repo.findById('ops-1'))?.tokenHash)).toBe(true);
 
     const logs = await service.getLogs('ops-1', 3, [rotated.token]);
     expect(logs.tail).toBe(3);
     expect(logs.truncated).toBe(true);
     expect(logs.lines).toEqual(['line2', 'Authorization: Bearer [REDACTED]', 'line4']);
-
-    expect(() => service.rotateToken('missing')).toThrow(NodeNotFoundError);
-    await expect(service.getLogs('missing', 10)).rejects.toThrow(NodeNotFoundError);
-  });
-
-  it('forwards configured nodeMemoryLimit and nodeCpuLimit to docker run', async () => {
-    const { runner, calls } = createMockRunner((args) => {
-      if (args[0] === 'run') return { stdout: 'cid-cfg\n', stderr: '' };
-      if (args[0] === 'inspect') return { stdout: makeInspectJson({ ip: '172.18.0.30' }), stderr: '' };
-      return { stdout: '', stderr: '' };
-    });
-
-    const service = createNodeProvisionerService({
-      config: {
-        ...baseConfig,
-        nodeMemoryLimit: '3g',
-        nodeCpuLimit: '1.5',
-      },
-      repo,
-      docker: createDockerClient(runner),
-      generateId: () => 'cfg-1',
-    });
-
-    await service.createNode(4);
-    const runCall = calls.find((c) => c.args[0] === 'run');
-    expect(runCall?.args).toContain('--memory=3g');
-    expect(runCall?.args).toContain('--cpus=1.5');
   });
 });

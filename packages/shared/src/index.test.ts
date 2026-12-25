@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   API_CREATE_NODE_RATE_LIMIT_PER_HOUR,
   API_NODES_RATE_LIMIT_PER_MIN,
+  AUTH_MODES,
   BLOCKED_MINING_RPC_METHODS,
   BLOCKED_PROCESS_RPC_METHODS,
   BLOCKED_RPC_METHODS,
@@ -9,6 +10,9 @@ import {
   DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_DOCKER_NETWORK,
   DEFAULT_NODE_TTL_HOURS,
+  DEFAULT_PAID_PERIOD_DAYS,
+  DEFAULT_PLAN_SPEC,
+  DEFAULT_SUSPENDED_GRACE_DAYS,
   JSON_RPC_ERROR_CODES,
   MAX_CONCURRENT_NODES,
   MAX_NODE_TTL_HOURS,
@@ -18,14 +22,18 @@ import {
   MICRONOID_PER_NOID,
   MIN_NODE_TTL_HOURS,
   NODE_CUSTODY_NOTICE,
+  NODE_PLANS,
   NODE_STATUSES,
   NOID_DECIMALS,
   PARANO1D_LOOPBACK_RPC_PORT,
   RPC_GATEWAY_PORT,
   RPC_RATE_LIMIT_PER_MIN,
   RPC_UPSTREAM_TIMEOUT_MS,
+  SEALED_KEY_FILES,
   createRpcErrorResponse,
+  isAuthMode,
   isBlockedRpcMethod,
+  isNodePlan,
   isNodeStatus,
   isPlainObject,
   isValidU64String,
@@ -54,9 +62,24 @@ describe('constants', () => {
     expect(RPC_RATE_LIMIT_PER_MIN).toBe(120);
     expect(API_NODES_RATE_LIMIT_PER_MIN).toBe(30);
     expect(API_CREATE_NODE_RATE_LIMIT_PER_HOUR).toBe(5);
-    expect(NODE_STATUSES).toEqual(['provisioning', 'running', 'error', 'destroyed']);
+    expect(DEFAULT_SUSPENDED_GRACE_DAYS).toBe(7);
+    expect(DEFAULT_PAID_PERIOD_DAYS).toBe(30);
+    expect(AUTH_MODES).toEqual(['supabase', 'local-test']);
+    expect(DEFAULT_PLAN_SPEC).toEqual({
+      name: 'Dedicated Node',
+      cpu: '1 vCPU',
+      ram: '2 GiB RAM',
+      memoryLimit: '2g',
+      cpuLimit: '1',
+    });
+    expect(SEALED_KEY_FILES).toEqual(['wallet.key', 'p2p_identity.key']);
+    expect(NODE_STATUSES).toEqual(['provisioning', 'active', 'suspended', 'deleted']);
+    expect(NODE_PLANS).toEqual(['dedicated', 'sandbox']);
+    expect(JSON_RPC_ERROR_CODES.PAYMENT_REQUIRED).toBe(-32002);
     expect(NODE_CUSTODY_NOTICE).toContain('01');
-    expect(NODE_CUSTODY_NOTICE.toLowerCase()).toContain('mainnet');
+    expect(NODE_CUSTODY_NOTICE).toContain('AES-256-GCM');
+    expect(NODE_CUSTODY_NOTICE.toLowerCase()).not.toContain('ephemeral');
+    expect(NODE_CUSTODY_NOTICE.toLowerCase()).not.toContain('disposable');
   });
 
   it('exports the exact 6 blocked RPC methods (2 process, 4 mining)', () => {
@@ -118,11 +141,36 @@ describe('isPlainObject', () => {
 describe('isNodeStatus', () => {
   it('validates canonical node statuses', () => {
     expect(isNodeStatus('provisioning')).toBe(true);
-    expect(isNodeStatus('running')).toBe(true);
-    expect(isNodeStatus('error')).toBe(true);
-    expect(isNodeStatus('destroyed')).toBe(true);
+    expect(isNodeStatus('active')).toBe(true);
+    expect(isNodeStatus('suspended')).toBe(true);
+    expect(isNodeStatus('deleted')).toBe(true);
+    expect(isNodeStatus('running')).toBe(false);
+    expect(isNodeStatus('error')).toBe(false);
+    expect(isNodeStatus('destroyed')).toBe(false);
     expect(isNodeStatus('stopped')).toBe(false);
     expect(isNodeStatus(null)).toBe(false);
+  });
+});
+
+describe('isNodePlan', () => {
+  it('validates canonical node plans', () => {
+    expect(isNodePlan('dedicated')).toBe(true);
+    expect(isNodePlan('sandbox')).toBe(true);
+    expect(isNodePlan('enterprise')).toBe(false);
+    expect(isNodePlan('')).toBe(false);
+    expect(isNodePlan(null)).toBe(false);
+    expect(isNodePlan(undefined)).toBe(false);
+  });
+});
+
+describe('isAuthMode', () => {
+  it('validates supported auth modes', () => {
+    expect(isAuthMode('supabase')).toBe(true);
+    expect(isAuthMode('local-test')).toBe(true);
+    expect(isAuthMode('local')).toBe(false);
+    expect(isAuthMode('dev')).toBe(false);
+    expect(isAuthMode(null)).toBe(false);
+    expect(isAuthMode(undefined)).toBe(false);
   });
 });
 

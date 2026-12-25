@@ -2,33 +2,69 @@
  * Canonical contract types shared across control-plane, web UI, and tests.
  */
 
-export const NODE_STATUSES = ['provisioning', 'running', 'error', 'destroyed'] as const;
+import type { AuthMode } from './constants.js';
+
+export const NODE_STATUSES = ['provisioning', 'active', 'suspended', 'deleted'] as const;
 
 export type NodeStatus = (typeof NODE_STATUSES)[number];
 
-/** Canonical camelCase representation of a row in the SQLite `nodes` table. */
+export const NODE_PLANS = ['dedicated', 'sandbox'] as const;
+
+export type NodePlan = (typeof NODE_PLANS)[number];
+
+/** Decrypted JSON shape stored in `nodes.encrypted_meta`. */
+export interface NodeEncryptedMeta {
+  internalHost?: string | null;
+  containerName?: string | null;
+  ownerEmail?: string | null;
+  label?: string | null;
+  network?: string | null;
+}
+
+/** Canonical camelCase representation of a row in the `nodes` table. */
 export interface NodeRecord {
   id: string;
+  userId: string;
   containerId: string | null;
   volumeName: string;
   internalHost: string | null;
   rpcPort: number;
   tokenHash: string;
   status: NodeStatus;
+  plan: NodePlan;
+  paidUntil: string;
+  suspendedAt: string | null;
+  encryptedMeta: string | null;
   createdAt: string;
-  expiresAt: string;
+  updatedAt: string;
+}
+
+/** Safe public view of a node that never exposes internal hosts, volume/container IDs, token hashes, or ciphertext. */
+export interface PublicNodeSummary {
+  nodeId: string;
+  rpcUrl: string;
+  status: NodeStatus;
+  plan: NodePlan;
+  paidUntil: string;
+  suspendedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CreateNodeRequest {
-  /** Requested node lifetime in whole hours (`1..72`). Defaults to `DEFAULT_NODE_TTL_HOURS`. */
-  ttlHours?: number;
+  plan?: NodePlan;
+  label?: string;
 }
 
 export interface CreateNodeResponse {
   nodeId: string;
   rpcUrl: string;
   token: string;
-  expiresAt: string;
+  status: NodeStatus;
+  plan: NodePlan;
+  paidUntil: string;
+  suspendedAt: string | null;
+  createdAt: string;
 }
 
 export interface NodeWalletInfo {
@@ -44,12 +80,63 @@ export interface NodeMetrics {
 
 export interface NodeStatusResponse {
   status: NodeStatus;
+  plan: NodePlan;
   blockHeight: number | null;
   peers: number | null;
   synced: boolean;
-  expiresAt: string;
+  paidUntil: string;
+  suspendedAt: string | null;
   wallet?: NodeWalletInfo;
   metrics?: NodeMetrics;
+}
+
+export interface BillingEvent {
+  id: string;
+  userId: string;
+  eventType: string;
+  amountDisplay: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface AccountUser {
+  id: string;
+  email: string | null;
+}
+
+export interface AccountResponse {
+  user: AccountUser;
+  node: PublicNodeSummary | null;
+  billingEvents: BillingEvent[];
+}
+
+export interface PlanSpec {
+  name: string;
+  cpu: string;
+  ram: string;
+  memoryLimit: string;
+  cpuLimit: string;
+}
+
+export interface PublicConfigResponse {
+  authMode: AuthMode;
+  supabaseUrl: string | null;
+  supabaseAnonKey: string | null;
+  suspendedGraceDays: number;
+  planSpec: PlanSpec;
+  mockMode: boolean;
+}
+
+export interface AdminLifecycleResponse {
+  nodeId: string;
+  status: NodeStatus;
+  paidUntil: string;
+  suspendedAt: string | null;
+}
+
+export interface LocalAuthResponse {
+  accessToken: string;
+  user: AccountUser;
 }
 
 export interface RotateTokenResponse {

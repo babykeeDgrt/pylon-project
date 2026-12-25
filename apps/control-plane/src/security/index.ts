@@ -20,3 +20,18 @@ export {
   sanitizeLogLines,
   stripAnsi,
 } from './redact.js';
+export {
+  AES_256_KEY_BYTES,
+  AES_GCM_IV_BYTES,
+  AES_GCM_TAG_BYTES,
+  CIPHER_VERSION,
+  createCipher,
+  decryptBuffer,
+  decryptJson,
+  decryptString,
+  encryptBuffer,
+  encryptJson,
+  encryptString,
+  parseMasterKey,
+  type Cipher,
+} from './crypto.js';

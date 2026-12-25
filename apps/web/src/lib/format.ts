@@ -1,33 +1,33 @@
 import {
 	MICRONOID_PER_NOID,
-	MAX_NODE_TTL_HOURS,
-	MIN_NODE_TTL_HOURS,
 	NOID_DECIMALS,
-	validateTtlHours,
 	type HealthResponse,
 	type NodeStatus,
-	type NodeStatusResponse
+	type NodeStatusResponse,
+	type PublicNodeSummary
 } from '@noid-cloud/shared';
 
 export const ACTIVE_NODE_STORAGE_KEY = 'noid-cloud:active-node';
-export const TTL_PRESETS = [1, 6, 24, 72] as const;
 
+/**
+ * Tab-scoped per-node RPC bearer token record stored strictly in `sessionStorage`.
+ */
 export interface ActiveNodeSession {
 	nodeId: string;
 	rpcUrl: string;
 	token: string;
-	expiresAt: string;
+	paidUntil?: string;
 }
 
-export interface CountdownState {
-	label: string;
-	remainingMs: number;
-	expired: boolean;
-	urgent: boolean;
+/**
+ * Public node record merged with any matching tab-scoped plaintext RPC bearer token.
+ */
+export interface ActiveNodeContext extends PublicNodeSummary {
+	rpcToken: string | null;
 }
 
 export type StatusTone = 'emerald' | 'amber' | 'rose' | 'zinc' | 'sky';
-export type StatusIcon = 'check' | 'spinner' | 'pulse' | 'warning' | 'stop';
+export type StatusIcon = 'check' | 'spinner' | 'pulse' | 'warning' | 'stop' | 'lock';
 
 export interface StatusDisplay {
 	label: string;
@@ -249,51 +249,22 @@ export function parseActiveNodeSession(raw: string | null): ActiveNodeSession | 
 		if (
 			!isNonEmptyString(record.nodeId) ||
 			!isNonEmptyString(record.rpcUrl) ||
-			!isNonEmptyString(record.token) ||
-			!isNonEmptyString(record.expiresAt)
+			!isNonEmptyString(record.token)
 		) {
 			return null;
 		}
-		return {
+		const result: ActiveNodeSession = {
 			nodeId: record.nodeId,
 			rpcUrl: record.rpcUrl,
-			token: record.token,
-			expiresAt: record.expiresAt
+			token: record.token
 		};
+		if (isNonEmptyString(record.paidUntil)) {
+			result.paidUntil = record.paidUntil;
+		}
+		return result;
 	} catch {
 		return null;
 	}
-}
-
-/**
- * Formats the remaining TTL until `expiresAt` as `HH:MM:SS` (supporting values >= 24h, e.g. `72:00:00`).
- */
-export function formatCountdown(expiresAt: string, nowMs: number = Date.now()): CountdownState {
-	const expiryMs = Date.parse(expiresAt);
-	if (!Number.isFinite(expiryMs)) {
-		return { label: '--:--:--', remainingMs: 0, expired: false, urgent: false };
-	}
-
-	const diff = expiryMs - nowMs;
-	if (diff <= 0) {
-		return { label: '00:00:00', remainingMs: 0, expired: true, urgent: true };
-	}
-
-	const totalSeconds = Math.floor(diff / 1000);
-	const hours = Math.floor(totalSeconds / 3600);
-	const minutes = Math.floor((totalSeconds % 3600) / 60);
-	const seconds = totalSeconds % 60;
-
-	const hh = String(hours).padStart(2, '0');
-	const mm = String(minutes).padStart(2, '0');
-	const ss = String(seconds).padStart(2, '0');
-
-	return {
-		label: `${hh}:${mm}:${ss}`,
-		remainingMs: diff,
-		expired: false,
-		urgent: diff < 60 * 60 * 1000
-	};
 }
 
 /**
@@ -310,6 +281,44 @@ export function formatTimestamp(iso: string): string {
 		minute: '2-digit',
 		timeZoneName: 'short'
 	});
+}
+
+/**
+ * Formats an ISO timestamp as a concise calendar date (e.g., `Jan 24, 2027`).
+ */
+export function formatDate(iso: string | null | undefined): string {
+	if (!iso) return '—';
+	const ms = Date.parse(iso);
+	if (!Number.isFinite(ms)) return iso;
+	return new Date(ms).toLocaleDateString(undefined, {
+		year: 'numeric',
+		month: 'short',
+		day: 'numeric'
+	});
+}
+
+/**
+ * Calculates the ISO deletion deadline after a node is suspended for `graceDays`.
+ */
+export function computeGraceDeletionDate(
+	suspendedAt: string | null | undefined,
+	graceDays: number
+): string | null {
+	if (!suspendedAt || !Number.isFinite(graceDays)) return null;
+	const suspendedMs = Date.parse(suspendedAt);
+	if (!Number.isFinite(suspendedMs)) return null;
+	return new Date(suspendedMs + graceDays * 86_400_000).toISOString();
+}
+
+/**
+ * Formats a billing event type slug into a clean title-cased label.
+ */
+export function formatBillingEventType(eventType: string): string {
+	const trimmed = eventType.trim();
+	if (!trimmed) return 'Event';
+	return trimmed
+		.replace(/[_.-]+/g, ' ')
+		.replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 /**
@@ -404,14 +413,14 @@ export function buildTypeScriptSnippet(rpcUrl: string, token: string): string {
 }
 
 /**
- * Derives the Sync State card label from the latest `/status` payload and destroyed flag.
+ * Derives the Sync State card label from the latest `/status` payload and deleted flag.
  */
 export function getSyncStateLabel(
 	nodeStatus: NodeStatusResponse | null,
 	nodeGone: boolean
 ): string {
-	if (nodeGone) return 'Destroyed';
-	if (nodeStatus?.status === 'error') return 'Error';
+	if (nodeGone || nodeStatus?.status === 'deleted') return 'Deleted';
+	if (nodeStatus?.status === 'suspended') return 'Suspended';
 	if (nodeStatus === null || nodeStatus.status === 'provisioning') return 'Provisioning';
 	if (nodeStatus.synced) return 'Synced';
 	if (nodeStatus.blockHeight === null && nodeStatus.peers === null) return 'Initializing';
@@ -434,12 +443,12 @@ export function getStatusDisplay(
 				label: 'Provisioning',
 				tone: 'amber',
 				icon: 'spinner',
-				description: 'Container is starting up.'
+				description: 'Dedicated container is starting up.'
 			};
-		case 'running':
+		case 'active':
 			if (synced) {
 				return {
-					label: 'Synced',
+					label: 'Dedicated · Active',
 					tone: 'emerald',
 					icon: 'check',
 					description: 'Node is synced and ready.'
@@ -447,7 +456,7 @@ export function getStatusDisplay(
 			}
 			if (blockHeight === null && peers === null) {
 				return {
-					label: 'Running',
+					label: 'Dedicated · Active',
 					tone: 'sky',
 					icon: 'pulse',
 					description:
@@ -455,24 +464,24 @@ export function getStatusDisplay(
 				};
 			}
 			return {
-				label: 'Running',
+				label: 'Dedicated · Active',
 				tone: 'sky',
 				icon: 'pulse',
 				description: 'Node is syncing with peers (RPC derivation is available now).'
 			};
-		case 'error':
+		case 'suspended':
 			return {
-				label: 'Error',
-				tone: 'rose',
-				icon: 'warning',
-				description: 'Node reported a runtime or upstream RPC error.'
+				label: 'Suspended · Payment Required',
+				tone: 'amber',
+				icon: 'lock',
+				description: 'Container stopped — wallet and identity keys are sealed with AES-256-GCM at rest.'
 			};
-		case 'destroyed':
+		case 'deleted':
 			return {
-				label: 'Destroyed',
+				label: 'Deleted',
 				tone: 'zinc',
 				icon: 'stop',
-				description: 'This node has been destroyed and its volume removed.'
+				description: 'This node has been deleted and its volume removed.'
 			};
 	}
 }
@@ -520,35 +529,4 @@ function sanitizeFilename(raw: string): string {
 		.replace(/[\r\n\0]/g, '')
 		.replace(/[/\\]/g, '')
 		.trim();
-}
-
-/**
- * Validates raw user input for the TTL hours numeric field using shared contract bounds.
- */
-export function validateTtlInput(raw: string): {
-	valid: boolean;
-	value: number | null;
-	error: string | null;
-} {
-	const trimmed = raw.trim();
-	if (!trimmed) {
-		return {
-			valid: false,
-			value: null,
-			error: `Enter a whole number between ${MIN_NODE_TTL_HOURS} and ${MAX_NODE_TTL_HOURS}.`
-		};
-	}
-	if (!/^\d+$/.test(trimmed)) {
-		return {
-			valid: false,
-			value: null,
-			error: `TTL must be a whole number of hours (${MIN_NODE_TTL_HOURS}–${MAX_NODE_TTL_HOURS}).`
-		};
-	}
-	const parsed = Number(trimmed);
-	const result = validateTtlHours(parsed);
-	if (!result.ok) {
-		return { valid: false, value: null, error: result.error };
-	}
-	return { valid: true, value: result.ttlHours, error: null };
 }

@@ -1,12 +1,14 @@
 <script lang="ts">
-	import type { NodeStatusResponse } from '@noid-cloud/shared';
-	import { ApiError, destroyNode, fetchNodeStatus } from '$lib/api';
+	import type { BillingEvent, NodeStatusResponse, PlanSpec } from '@noid-cloud/shared';
+	import { ApiError, fetchNodeStatus } from '$lib/api';
 	import {
-		formatCountdown,
+		computeGraceDeletionDate,
+		formatDate,
 		getStatusDisplay,
 		resolveAbsoluteRpcUrl,
-		type ActiveNodeSession
+		type ActiveNodeContext
 	} from '$lib/format';
+	import BillingSettingsTab from './BillingSettingsTab.svelte';
 	import Icon from './Icon.svelte';
 	import LogsMetricsTab from './LogsMetricsTab.svelte';
 	import OverviewTab from './OverviewTab.svelte';
@@ -15,28 +17,43 @@
 
 	const DEFAULT_API_BASE = import.meta.env?.VITE_API_BASE_URL ?? '';
 
-	type TabId = 'overview' | 'wallet' | 'playground' | 'logs';
+	type TabId = 'overview' | 'wallet' | 'playground' | 'logs' | 'billing';
 
 	const TABS: readonly {
 		id: TabId;
 		label: string;
-		icon: 'layers' | 'wallet' | 'code' | 'activity';
+		icon: 'layers' | 'wallet' | 'code' | 'activity' | 'credit-card';
 	}[] = [
 		{ id: 'overview', label: 'Overview & Connect', icon: 'layers' },
 		{ id: 'wallet', label: 'Node Wallet & Backup', icon: 'wallet' },
 		{ id: 'playground', label: 'RPC Playground', icon: 'code' },
-		{ id: 'logs', label: 'Logs & Metrics', icon: 'activity' }
+		{ id: 'logs', label: 'Logs & Metrics', icon: 'activity' },
+		{ id: 'billing', label: 'Billing & Settings', icon: 'credit-card' }
 	] as const;
 
 	let {
-		session,
-		onReturnToLaunch,
+		node,
+		accessToken,
+		billingEvents,
+		planSpec,
+		suspendedGraceDays,
 		onTokenRotated,
+		onDeleted,
+		onStatusUpdate,
+		onReturnToLaunch,
+		onUnauthorized,
 		onAnnounce
 	}: {
-		session: ActiveNodeSession;
-		onReturnToLaunch: (message?: string) => void;
+		node: ActiveNodeContext;
+		accessToken: string;
+		billingEvents: BillingEvent[];
+		planSpec: PlanSpec;
+		suspendedGraceDays: number;
 		onTokenRotated: (newToken: string) => void;
+		onDeleted: (message: string) => void;
+		onStatusUpdate: (status: NodeStatusResponse) => void;
+		onReturnToLaunch: (message?: string) => void;
+		onUnauthorized: () => void;
 		onAnnounce: (message: string) => void;
 	} = $props();
 
@@ -45,26 +62,27 @@
 		overview: undefined,
 		wallet: undefined,
 		playground: undefined,
-		logs: undefined
+		logs: undefined,
+		billing: undefined
 	});
 
 	let nodeStatus = $state<NodeStatusResponse | null>(null);
 	let statusError = $state<string | null>(null);
 	let nodeGone = $state(false);
 	let nodeGoneReason = $state('');
-	let nowMs = $state(Date.now());
-
-	let confirmingDestroy = $state(false);
-	let destroying = $state(false);
-	let destroyError = $state<string | null>(null);
-
 	let tokenRevealed = $state(false);
 
-	let effectiveExpiresAt = $derived(nodeStatus?.expiresAt ?? session.expiresAt);
-	let countdown = $derived(formatCountdown(effectiveExpiresAt, nowMs));
+	let effectiveStatus = $derived(nodeGone ? 'deleted' : (nodeStatus?.status ?? node.status));
+	let effectivePaidUntil = $derived(nodeStatus?.paidUntil ?? node.paidUntil);
+	let effectiveSuspendedAt = $derived(nodeStatus?.suspendedAt ?? node.suspendedAt);
+	let isSuspended = $derived(!nodeGone && effectiveStatus === 'suspended');
+	let graceDeletionIso = $derived(
+		isSuspended ? computeGraceDeletionDate(effectiveSuspendedAt, suspendedGraceDays) : null
+	);
+
 	let displayStatus = $derived(
 		nodeGone
-			? getStatusDisplay('destroyed', false)
+			? getStatusDisplay('deleted', false)
 			: nodeStatus
 				? getStatusDisplay(
 						nodeStatus.status,
@@ -72,11 +90,12 @@
 						nodeStatus.blockHeight,
 						nodeStatus.peers
 					)
-				: getStatusDisplay('provisioning', false)
+				: getStatusDisplay(node.status, false)
 	);
+
 	let absoluteRpcUrl = $derived(
 		resolveAbsoluteRpcUrl(
-			session.rpcUrl,
+			node.rpcUrl,
 			typeof window !== 'undefined' ? window.location.origin : '',
 			DEFAULT_API_BASE
 		)
@@ -135,37 +154,37 @@
 	async function pollStatus(signal?: AbortSignal) {
 		if (nodeGone) return;
 		try {
-			const res = await fetchNodeStatus(session.nodeId, session.token, { signal });
+			const res = await fetchNodeStatus(node.nodeId, accessToken, { signal });
 			nodeStatus = res;
 			statusError = null;
-			if (res.status === 'destroyed') {
+			onStatusUpdate(res);
+			if (res.status === 'deleted') {
 				nodeGone = true;
-				nodeGoneReason = 'This node has been destroyed and its volume removed.';
-				onAnnounce('Node has been destroyed.');
+				nodeGoneReason = 'This node has been deleted and its volume removed.';
+				onAnnounce('Node has been deleted.');
 			}
 		} catch (err) {
 			if (err instanceof DOMException && err.name === 'AbortError') return;
 			if (err instanceof ApiError && err.status === 404) {
 				nodeGone = true;
-				nodeGoneReason =
-					'This node is no longer available (it may have been destroyed or its TTL expired).';
+				nodeGoneReason = 'This node is no longer available (it may have been deleted).';
 				statusError = null;
-				onAnnounce('Node not found. It was destroyed or expired.');
+				onAnnounce('Node not found. It was deleted.');
 				return;
 			}
 			if (err instanceof ApiError && err.status === 401) {
-				statusError =
-					'Bearer token rejected (HTTP 401). This tab may hold a stale token after rotation or replacement.';
+				onUnauthorized();
 				return;
 			}
 			statusError = err instanceof ApiError ? err.message : 'Unable to refresh node status.';
 		}
 	}
 
-	// Poll status every 5 seconds; restarts cleanly if session.token rotates
+	// Poll status every 5 seconds using the authenticated user JWT (works for active, provisioning, and suspended)
 	$effect(() => {
 		const controller = new AbortController();
-		void session.token;
+		void node.nodeId;
+		void accessToken;
 		pollStatus(controller.signal);
 		const pollTimer = setInterval(() => {
 			if (!nodeGone) pollStatus(controller.signal);
@@ -175,48 +194,47 @@
 			clearInterval(pollTimer);
 		};
 	});
-
-	// Tick TTL countdown every second
-	$effect(() => {
-		const tickTimer = setInterval(() => {
-			nowMs = Date.now();
-		}, 1000);
-		return () => clearInterval(tickTimer);
-	});
-
-	async function handleConfirmDestroy() {
-		destroying = true;
-		destroyError = null;
-		try {
-			await destroyNode(session.nodeId, session.token);
-			onReturnToLaunch(`Node ${session.nodeId} destroyed.`);
-		} catch (err) {
-			const message =
-				err instanceof ApiError ? err.message : 'Failed to destroy node. Try again.';
-			destroyError = message;
-			onAnnounce(message);
-		} finally {
-			destroying = false;
-		}
-	}
 </script>
 
 <div data-testid="active-node-view" class="space-y-5">
-	<!-- Copy-now warning -->
-	<div
-		data-testid="copy-now-warning"
-		role="note"
-		class="flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-950/35 px-4 py-3 text-sm text-amber-100"
-	>
-		<Icon name="key" class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-		<p>
-			<strong class="font-semibold text-amber-200">Copy your bearer token now.</strong>
-			It is shown only once (or until rotated) and lives only in this browser tab's
-			<code class="font-mono text-amber-200">sessionStorage</code>. Closing this tab clears it.
-		</p>
-	</div>
+	<!-- Suspended Reactivation Banner -->
+	{#if isSuspended}
+		<div
+			data-testid="suspended-banner"
+			role="alert"
+			class="flex flex-col gap-3 rounded-xl border border-rose-500/45 bg-gradient-to-r from-amber-950/60 to-rose-950/55 p-4 text-sm text-amber-50 sm:flex-row sm:items-start sm:justify-between"
+		>
+			<div class="flex items-start gap-3">
+				<Icon name="lock" class="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+				<div class="space-y-1 text-xs leading-relaxed sm:text-sm">
+					<p class="font-semibold text-amber-200">
+						Node suspended — payment required to reactivate
+					</p>
+					<p class="text-amber-100/90">
+						Your container is stopped and <code class="font-mono text-amber-200">/rpc/{node.nodeId}</code>
+						returns <code class="font-mono text-amber-200">402 Payment Required</code>.
+						<code class="font-mono text-amber-200">wallet.key</code> and
+						<code class="font-mono text-amber-200">p2p_identity.key</code> are sealed with
+						AES-256-GCM at rest. Backup downloads remain available, and data is retained for
+						{suspendedGraceDays} days after suspension{graceDeletionIso
+							? ` (until ${formatDate(graceDeletionIso)})`
+							: ''} before permanent deletion.
+					</p>
+				</div>
+			</div>
+			<button
+				type="button"
+				data-testid="go-to-billing-button"
+				onclick={() => selectTab('billing')}
+				class="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-md border border-amber-400/60 bg-amber-500/20 px-3.5 py-2 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/30"
+			>
+				<Icon name="credit-card" class="h-3.5 w-3.5" />
+				<span>Billing &amp; Settings</span>
+			</button>
+		</div>
+	{/if}
 
-	<!-- Node destroyed / expired notice -->
+	<!-- Node deleted notice -->
 	{#if nodeGone}
 		<div
 			data-testid="node-gone-notice"
@@ -230,10 +248,10 @@
 			<button
 				type="button"
 				data-testid="return-to-launch-button"
-				onclick={() => onReturnToLaunch('Returned to Launch View.')}
+				onclick={() => onReturnToLaunch('Returned to deployment console.')}
 				class="shrink-0 rounded-md border border-zinc-600 bg-zinc-900 px-3.5 py-1.5 text-xs font-semibold text-zinc-100 hover:border-zinc-400 hover:bg-zinc-800"
 			>
-				Return to Launch View
+				Deploy New Node
 			</button>
 		</div>
 	{/if}
@@ -266,7 +284,7 @@
 					<span>
 						ID:
 						<code data-testid="node-id" class="font-mono text-zinc-200 select-all">
-							{session.nodeId}
+							{node.nodeId}
 						</code>
 					</span>
 					<span class="hidden text-zinc-700 sm:inline" aria-hidden="true">·</span>
@@ -275,77 +293,36 @@
 			</div>
 
 			<div class="flex flex-wrap items-center gap-3 lg:justify-end">
-				<!-- TTL Countdown -->
-				<div
-					class="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2"
-				>
-					<Icon
-						name="clock"
-						class="h-4 w-4 shrink-0 {countdown.urgent ? 'text-amber-400' : 'text-zinc-500'}"
-					/>
-					<div class="leading-none">
-						<p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">TTL</p>
-						<p
-							data-testid="ttl-countdown"
-							class="mt-0.5 font-mono text-sm font-semibold tabular-nums {countdown.urgent
-								? 'text-amber-300'
-								: 'text-zinc-100'}"
-						>
-							{countdown.label}
-						</p>
-					</div>
-				</div>
-
-				<!-- Two-step Destroy Node -->
-				{#if confirmingDestroy}
+				{#if isSuspended}
 					<div
-						data-testid="destroy-confirm-panel"
-						role="alert"
-						class="flex flex-wrap items-center gap-2 rounded-lg border border-rose-500/50 bg-rose-950/60 px-3 py-2"
+						data-testid="suspended-grace-header"
+						class="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2"
 					>
-						<span class="text-xs font-medium text-rose-100">Destroy &amp; wipe volume?</span>
-						<button
-							type="button"
-							data-testid="confirm-destroy-button"
-							disabled={destroying}
-							onclick={handleConfirmDestroy}
-							class="inline-flex items-center gap-1.5 rounded-md border border-rose-400/70 bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
-						>
-							{#if destroying}
-								<Icon name="spinner" class="h-3.5 w-3.5" />
-								<span>Destroying…</span>
-							{:else}
-								<Icon name="trash" class="h-3.5 w-3.5" />
-								<span>Confirm Destroy</span>
-							{/if}
-						</button>
-						<button
-							type="button"
-							data-testid="cancel-destroy-button"
-							disabled={destroying}
-							onclick={() => {
-								confirmingDestroy = false;
-								destroyError = null;
-							}}
-							class="rounded-md border border-zinc-600 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:border-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
-						>
-							Cancel
-						</button>
+						<Icon name="clock" class="h-4 w-4 shrink-0 text-amber-400" />
+						<div class="leading-none">
+							<p class="text-[10px] font-semibold uppercase tracking-wider text-amber-300/80">
+								Grace Retention
+							</p>
+							<p class="mt-0.5 font-mono text-xs font-semibold text-amber-200">
+								{graceDeletionIso ? `Until ${formatDate(graceDeletionIso)}` : `${suspendedGraceDays} days`}
+							</p>
+						</div>
 					</div>
 				{:else}
-					<button
-						type="button"
-						data-testid="destroy-button"
-						disabled={nodeGone}
-						onclick={() => {
-							confirmingDestroy = true;
-							destroyError = null;
-						}}
-						class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-950/60 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:border-rose-400 hover:bg-rose-900/70 disabled:cursor-not-allowed disabled:opacity-50"
+					<div
+						data-testid="paid-until-header"
+						class="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2"
 					>
-						<Icon name="trash" class="h-3.5 w-3.5" />
-						<span>Destroy Node</span>
-					</button>
+						<Icon name="clock" class="h-4 w-4 shrink-0 text-zinc-500" />
+						<div class="leading-none">
+							<p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+								Paid Until
+							</p>
+							<p class="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+								{formatDate(effectivePaidUntil)}
+							</p>
+						</div>
+					</div>
 				{/if}
 			</div>
 		</div>
@@ -360,20 +337,9 @@
 				<span>{statusError}</span>
 			</p>
 		{/if}
-
-		{#if destroyError}
-			<p
-				data-testid="destroy-error"
-				role="alert"
-				class="mt-2 flex items-center gap-2 text-xs text-rose-300"
-			>
-				<Icon name="warning" class="h-3.5 w-3.5 shrink-0" />
-				<span>{destroyError}</span>
-			</p>
-		{/if}
 	</section>
 
-	<!-- Accessible 4-Tab Bar -->
+	<!-- Accessible 5-Tab Bar -->
 	<div class="space-y-5">
 		<div
 			role="tablist"
@@ -410,31 +376,60 @@
 		<!-- Tab Panels -->
 		<div role="tabpanel" aria-labelledby="tab-overview" hidden={activeTab !== 'overview'}>
 			<OverviewTab
-				{session}
+				{node}
+				{accessToken}
 				{nodeStatus}
 				{absoluteRpcUrl}
-				{effectiveExpiresAt}
+				{effectivePaidUntil}
+				{isSuspended}
 				{nodeGone}
 				bind:tokenRevealed
 				{onTokenRotated}
+				{onUnauthorized}
 				{onAnnounce}
 			/>
 		</div>
 
 		<div role="tabpanel" aria-labelledby="tab-wallet" hidden={activeTab !== 'wallet'}>
-			<WalletBackupTab {session} {nodeStatus} {nodeGone} {onAnnounce} />
+			<WalletBackupTab
+				{node}
+				{accessToken}
+				{nodeStatus}
+				{isSuspended}
+				{nodeGone}
+				{onUnauthorized}
+				{onAnnounce}
+			/>
 		</div>
 
 		<div role="tabpanel" aria-labelledby="tab-playground" hidden={activeTab !== 'playground'}>
-			<RpcPlaygroundTab {session} {absoluteRpcUrl} {nodeGone} {onAnnounce} />
+			<RpcPlaygroundTab {node} {absoluteRpcUrl} {isSuspended} {nodeGone} {onAnnounce} />
 		</div>
 
 		<div role="tabpanel" aria-labelledby="tab-logs" hidden={activeTab !== 'logs'}>
 			<LogsMetricsTab
-				{session}
+				{node}
+				{accessToken}
 				{nodeStatus}
+				{isSuspended}
 				{nodeGone}
 				isActive={activeTab === 'logs'}
+				{onUnauthorized}
+				{onAnnounce}
+			/>
+		</div>
+
+		<div role="tabpanel" aria-labelledby="tab-billing" hidden={activeTab !== 'billing'}>
+			<BillingSettingsTab
+				{node}
+				{accessToken}
+				{nodeStatus}
+				{billingEvents}
+				{planSpec}
+				{suspendedGraceDays}
+				{nodeGone}
+				{onDeleted}
+				{onUnauthorized}
 				{onAnnounce}
 			/>
 		</div>
