@@ -1,0 +1,405 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import { createNodesRepository, type NodesRepository } from '../db/nodes-repository.js';
+import { createDockerClient, createNodeProvisionerService, type DockerRunner } from '../provisioner/index.js';
+import { generateBearerToken, hashToken } from '../security/tokens.js';
+import { createNodesRoute } from './nodes.js';
+
+function makeTarStream(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+}
+
+function createHarness(options: {
+  adminApiKey?: string;
+  maxConcurrentNodes?: number;
+  allowedOrigins?: readonly string[];
+  apiNodesRateLimitPerMin?: number;
+  apiCreateNodeRateLimitPerHour?: number;
+  now?: () => number;
+  fetchImpl?: typeof fetch;
+} = {}) {
+  const repo = createNodesRepository(':memory:');
+  const dockerCalls: Array<{ kind: 'exec' | 'spawn'; args: readonly string[] }> = [];
+  let seq = 0;
+
+  const runner: DockerRunner = {
+    async exec(args) {
+      dockerCalls.push({ kind: 'exec', args: [...args] });
+      if (args[0] === 'network' && args[1] === 'inspect') {
+        throw new Error('No such network');
+      }
+      if (args[0] === 'run') {
+        seq += 1;
+        return { stdout: `cid-${seq}\n`, stderr: '' };
+      }
+      if (args[0] === 'inspect') {
+        return {
+          stdout: JSON.stringify([
+            {
+              State: { Running: true, Status: 'running' },
+              NetworkSettings: { Networks: { 'noid-cloud-net': { IPAddress: '172.18.0.15' } } },
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      return { stdout: '', stderr: '' };
+    },
+    spawn(args) {
+      dockerCalls.push({ kind: 'spawn', args: [...args] });
+      const content = args.includes('.') ? 'full-backup-bytes' : 'state-backup-bytes';
+      return {
+        stream: makeTarStream(content),
+        done: Promise.resolve(),
+        kill: vi.fn(),
+      };
+    },
+  };
+
+  const fetchImpl =
+    options.fetchImpl ??
+    vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { method: string };
+      if (body.method === 'paranoid_getChainInfo') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { height: 420 } }));
+      }
+      if (body.method === 'paranoid_getPeerCount') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 5 }));
+      }
+      if (body.method === 'paranoid_getNodeStatus') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { synced: true } }));
+      }
+      return new Response('', { status: 404 });
+    });
+
+  const nowMs = options.now ?? (() => Date.parse('2026-06-01T12:00:00.000Z'));
+  const docker = createDockerClient(runner);
+  const provisioner = createNodeProvisionerService({
+    config: {
+      dockerNetwork: 'noid-cloud-net',
+      parano1dImage: 'noid-cloud/parano1d-node:local',
+      parano1dMockImage: 'noid-cloud/parano1d-node:mock',
+      parano1dMock: true,
+      parano1dNetwork: 'mainnet',
+      maxConcurrentNodes: options.maxConcurrentNodes ?? 5,
+      defaultNodeTtlHours: 24,
+      rpcGatewayPort: 9602,
+      publicBaseUrl: 'https://noid.test',
+      port: 8080,
+    },
+    repo,
+    docker,
+    fetchImpl,
+    now: () => new Date(nowMs()),
+  });
+
+  const app = new Hono();
+  app.route(
+    '/',
+    createNodesRoute({
+      config: {
+        allowedOrigins: options.allowedOrigins ?? ['http://127.0.0.1:5173'],
+        adminApiKey: options.adminApiKey,
+        defaultNodeTtlHours: 24,
+        maxConcurrentNodes: options.maxConcurrentNodes ?? 5,
+        apiNodesRateLimitPerMin: options.apiNodesRateLimitPerMin ?? 30,
+        apiCreateNodeRateLimitPerHour: options.apiCreateNodeRateLimitPerHour ?? 5,
+      },
+      repo,
+      provisioner,
+      now: nowMs,
+      getClientIp: (c) => c.req.header('x-test-ip') ?? '127.0.0.1',
+    }),
+  );
+
+  return { app, repo, dockerCalls };
+}
+
+describe('/api/nodes routes', () => {
+  let activeRepos: NodesRepository[] = [];
+
+  beforeEach(() => {
+    activeRepos = [];
+  });
+
+  afterEach(() => {
+    for (const r of activeRepos) {
+      r.close();
+    }
+  });
+
+  function setup(opts?: Parameters<typeof createHarness>[0]) {
+    const h = createHarness(opts);
+    activeRepos.push(h.repo);
+    return h;
+  }
+
+  it('handles CORS preflight OPTIONS on /api/nodes and /api/nodes/:id/*', async () => {
+    const { app } = setup();
+
+    const ok1 = await app.request('/api/nodes', {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://127.0.0.1:5173' },
+    });
+    expect(ok1.status).toBe(204);
+    expect(ok1.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+    expect(ok1.headers.get('access-control-allow-methods')).toContain('DELETE');
+    expect(ok1.headers.get('access-control-allow-headers')).toContain('Authorization');
+    expect(ok1.headers.get('vary')).toContain('Origin');
+
+    const ok2 = await app.request('/api/nodes/node-1/status', {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://127.0.0.1:5173' },
+    });
+    expect(ok2.status).toBe(204);
+
+    const blocked = await app.request('/api/nodes/node-1/backup', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example' },
+    });
+    expect(blocked.status).toBe(403);
+  });
+
+  it('creates a node when ADMIN_API_KEY is unset and returns 201 CreateNodeResponse', async () => {
+    const { app, dockerCalls } = setup();
+
+    const res = await app.request('/api/nodes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:5173' },
+      body: JSON.stringify({ ttlHours: 6 }),
+    });
+    expect(res.status).toBe(201);
+    expect(res.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+
+    const body = (await res.json()) as {
+      nodeId: string;
+      rpcUrl: string;
+      token: string;
+      expiresAt: string;
+    };
+    expect(body.nodeId).toBeTruthy();
+    expect(body.rpcUrl).toBe(`https://noid.test/rpc/${body.nodeId}`);
+    expect(body.token.length).toBeGreaterThanOrEqual(40);
+    expect(body.expiresAt).toBe('2026-06-01T18:00:00.000Z');
+
+    const createNetCall = dockerCalls.find(
+      (c) => c.kind === 'exec' && c.args[0] === 'network' && c.args[1] === 'create',
+    );
+    expect(createNetCall?.args).not.toContain('--internal');
+
+    const runCall = dockerCalls.find((c) => c.kind === 'exec' && c.args[0] === 'run');
+    expect(runCall?.args).not.toContain('-p');
+    expect(runCall?.args).not.toContain('--publish');
+  });
+
+  it('enforces ADMIN_API_KEY when configured', async () => {
+    const { app } = setup({ adminApiKey: 'super-secret-admin-key' });
+
+    const missing = await app.request('/api/nodes', { method: 'POST' });
+    expect(missing.status).toBe(401);
+
+    const wrong = await app.request('/api/nodes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-key' },
+    });
+    expect(wrong.status).toBe(401);
+
+    const ok = await app.request('/api/nodes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super-secret-admin-key' },
+    });
+    expect(ok.status).toBe(201);
+  });
+
+  it('validates ttlHours and request body', async () => {
+    const { app } = setup({ apiCreateNodeRateLimitPerHour: 100 });
+
+    for (const badBody of ['{not json', '[]', '{"ttlHours":0}', '{"ttlHours":73}', '{"ttlHours":1.5}', '{"ttlHours":"24"}', '{"ttlHours":null}']) {
+      const res = await app.request('/api/nodes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: badBody,
+      });
+      expect(res.status, `expected 400 for body ${badBody}`).toBe(400);
+    }
+
+    const emptyOk = await app.request('/api/nodes', { method: 'POST' });
+    expect(emptyOk.status).toBe(201);
+  });
+
+  it('returns 503 when capacity is full', async () => {
+    const { app } = setup({ maxConcurrentNodes: 1 });
+
+    const first = await app.request('/api/nodes', { method: 'POST' });
+    expect(first.status).toBe(201);
+
+    const second = await app.request('/api/nodes', { method: 'POST' });
+    expect(second.status).toBe(503);
+  });
+
+  it('protects GET /api/nodes/:id/status with Bearer auth and handles 404 for unknown/destroyed/expired', async () => {
+    const { app, repo } = setup();
+
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
+
+    expect((await app.request(`/api/nodes/${nodeId}/status`)).status).toBe(401);
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/status`, {
+          headers: { Authorization: 'Bearer invalid-token' },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request('/api/nodes/nonexistent/status', {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+      ).status,
+    ).toBe(404);
+
+    const ok = await app.request(`/api/nodes/${nodeId}/status`, {
+      headers: { Authorization: `Bearer ${token}`, Origin: 'http://127.0.0.1:5173' },
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+    expect(await ok.json()).toEqual({
+      status: 'running',
+      blockHeight: 420,
+      peers: 5,
+      synced: true,
+      expiresAt: '2026-06-02T12:00:00.000Z',
+    });
+
+    const expToken = generateBearerToken();
+    repo.create({
+      id: 'expired-node',
+      containerId: 'cid-exp',
+      volumeName: 'noid-node-expired-node',
+      internalHost: '172.18.0.99',
+      tokenHash: hashToken(expToken),
+      status: 'running',
+      expiresAt: '2026-05-01T00:00:00.000Z',
+    });
+    expect(
+      (
+        await app.request('/api/nodes/expired-node/status', {
+          headers: { Authorization: `Bearer ${expToken}` },
+        })
+      ).status,
+    ).toBe(404);
+  });
+
+  it('streams backup tarballs excluding keys by default and including . only when include_wallet=1', async () => {
+    const { app, dockerCalls } = setup();
+
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
+
+    expect((await app.request(`/api/nodes/${nodeId}/backup`)).status).toBe(401);
+
+    const defRes = await app.request(`/api/nodes/${nodeId}/backup`, {
+      headers: { Authorization: `Bearer ${token}`, Origin: 'http://127.0.0.1:5173' },
+    });
+    expect(defRes.status).toBe(200);
+    expect(defRes.headers.get('content-type')).toBe('application/gzip');
+    expect(defRes.headers.get('x-noid-backup-includes-wallet')).toBe('false');
+    expect(defRes.headers.get('content-disposition')).toBe(
+      `attachment; filename="noid-node-${nodeId}-backup.tar.gz"`,
+    );
+    expect(defRes.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+    expect(defRes.headers.get('x-ratelimit-limit')).toBe('30');
+    expect(await defRes.text()).toBe('state-backup-bytes');
+
+    const defSpawn = dockerCalls.filter((c) => c.kind === 'spawn').at(-1);
+    expect(defSpawn?.args).not.toContain('wallet.key');
+    expect(defSpawn?.args).not.toContain('p2p_identity.key');
+    expect(defSpawn?.args).not.toContain('.');
+
+    // Non-'1' values must fail closed.
+    const strictRes = await app.request(`/api/nodes/${nodeId}/backup?include_wallet=true`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(strictRes.headers.get('x-noid-backup-includes-wallet')).toBe('false');
+
+    const fullRes = await app.request(`/api/nodes/${nodeId}/backup?include_wallet=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get('x-noid-backup-includes-wallet')).toBe('true');
+    expect(fullRes.headers.get('content-disposition')).toBe(
+      `attachment; filename="noid-node-${nodeId}-full-backup.tar.gz"`,
+    );
+    expect(await fullRes.text()).toBe('full-backup-bytes');
+
+    const fullSpawn = dockerCalls.filter((c) => c.kind === 'spawn').at(-1);
+    expect(fullSpawn?.args).toContain('.');
+  });
+
+  it('destroys node, removes container + volume, and returns 404 on repeat DELETE', async () => {
+    const { app, repo, dockerCalls } = setup();
+
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
+
+    expect((await app.request(`/api/nodes/${nodeId}`, { method: 'DELETE' })).status).toBe(401);
+
+    const del = await app.request(`/api/nodes/${nodeId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(del.status).toBe(200);
+    expect(await del.json()).toEqual({ nodeId, status: 'destroyed' });
+    expect(repo.findById(nodeId)?.status).toBe('destroyed');
+    expect(dockerCalls.some((c) => c.args[0] === 'rm')).toBe(true);
+    expect(dockerCalls.some((c) => c.args[0] === 'volume' && c.args[1] === 'rm')).toBe(true);
+
+    const second = await app.request(`/api/nodes/${nodeId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(second.status).toBe(404);
+  });
+
+  it('enforces 5/hour rate limit on POST /api/nodes and 30/min limit on /api/nodes* without double-counting', async () => {
+    const { app } = setup({
+      maxConcurrentNodes: 100,
+      apiCreateNodeRateLimitPerHour: 5,
+      apiNodesRateLimitPerMin: 30,
+    });
+
+    for (let i = 0; i < 5; i += 1) {
+      const res = await app.request('/api/nodes', {
+        method: 'POST',
+        headers: { 'x-test-ip': '10.0.0.1' },
+      });
+      expect(res.status).toBe(201);
+    }
+
+    const sixthCreate = await app.request('/api/nodes', {
+      method: 'POST',
+      headers: { 'x-test-ip': '10.0.0.1' },
+    });
+    expect(sixthCreate.status).toBe(429);
+    expect(sixthCreate.headers.get('retry-after')).toBeTruthy();
+
+    // Separate IP hits /api/nodes/unknown/status exactly 30 times; 31st is 429 (proves no double count).
+    for (let i = 0; i < 30; i += 1) {
+      const res = await app.request('/api/nodes/unknown/status', {
+        headers: { Authorization: 'Bearer tok', 'x-test-ip': '10.0.0.2' },
+      });
+      expect(res.status).toBe(404);
+    }
+    const over30 = await app.request('/api/nodes/unknown/status', {
+      headers: { Authorization: 'Bearer tok', 'x-test-ip': '10.0.0.2' },
+    });
+    expect(over30.status).toBe(429);
+    expect(over30.headers.get('retry-after')).toBeTruthy();
+  });
+});
