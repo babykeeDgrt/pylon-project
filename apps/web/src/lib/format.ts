@@ -1,0 +1,303 @@
+import {
+	MAX_NODE_TTL_HOURS,
+	MIN_NODE_TTL_HOURS,
+	validateTtlHours,
+	type HealthResponse,
+	type NodeStatus
+} from '@noid-cloud/shared';
+
+export const ACTIVE_NODE_STORAGE_KEY = 'noid-cloud:active-node';
+export const TTL_PRESETS = [1, 6, 24, 72] as const;
+
+export interface ActiveNodeSession {
+	nodeId: string;
+	rpcUrl: string;
+	token: string;
+	expiresAt: string;
+}
+
+export interface CountdownState {
+	label: string;
+	remainingMs: number;
+	expired: boolean;
+	urgent: boolean;
+}
+
+export type StatusTone = 'emerald' | 'amber' | 'rose' | 'zinc' | 'sky';
+export type StatusIcon = 'check' | 'spinner' | 'pulse' | 'warning' | 'stop';
+
+export interface StatusDisplay {
+	label: string;
+	tone: StatusTone;
+	icon: StatusIcon;
+	description: string;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+	return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Safely parses a stored `sessionStorage` JSON string into an `ActiveNodeSession`.
+ * Returns `null` if the payload is missing, malformed, or incomplete.
+ */
+export function parseActiveNodeSession(raw: string | null): ActiveNodeSession | null {
+	if (!raw) return null;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+			return null;
+		}
+		const record = parsed as Record<string, unknown>;
+		if (
+			!isNonEmptyString(record.nodeId) ||
+			!isNonEmptyString(record.rpcUrl) ||
+			!isNonEmptyString(record.token) ||
+			!isNonEmptyString(record.expiresAt)
+		) {
+			return null;
+		}
+		return {
+			nodeId: record.nodeId,
+			rpcUrl: record.rpcUrl,
+			token: record.token,
+			expiresAt: record.expiresAt
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Formats the remaining TTL until `expiresAt` as `HH:MM:SS` (supporting values >= 24h, e.g. `72:00:00`).
+ */
+export function formatCountdown(expiresAt: string, nowMs: number = Date.now()): CountdownState {
+	const expiryMs = Date.parse(expiresAt);
+	if (!Number.isFinite(expiryMs)) {
+		return { label: '--:--:--', remainingMs: 0, expired: false, urgent: false };
+	}
+
+	const diff = expiryMs - nowMs;
+	if (diff <= 0) {
+		return { label: '00:00:00', remainingMs: 0, expired: true, urgent: true };
+	}
+
+	const totalSeconds = Math.floor(diff / 1000);
+	const hours = Math.floor(totalSeconds / 3600);
+	const minutes = Math.floor((totalSeconds % 3600) / 60);
+	const seconds = totalSeconds % 60;
+
+	const hh = String(hours).padStart(2, '0');
+	const mm = String(minutes).padStart(2, '0');
+	const ss = String(seconds).padStart(2, '0');
+
+	return {
+		label: `${hh}:${mm}:${ss}`,
+		remainingMs: diff,
+		expired: false,
+		urgent: diff < 60 * 60 * 1000
+	};
+}
+
+/**
+ * Formats an ISO timestamp for readable display in the user's locale.
+ */
+export function formatTimestamp(iso: string): string {
+	const ms = Date.parse(iso);
+	if (!Number.isFinite(ms)) return iso;
+	return new Date(ms).toLocaleString(undefined, {
+		year: 'numeric',
+		month: 'short',
+		day: 'numeric',
+		hour: '2-digit',
+		minute: '2-digit',
+		timeZoneName: 'short'
+	});
+}
+
+/**
+ * Formats a nullable numeric metric (block height or peer count).
+ */
+export function formatMetric(value: number | null | undefined): string {
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return '—';
+	}
+	return value.toLocaleString();
+}
+
+/**
+ * Normalizes an optional API base URL by trimming whitespace and stripping trailing slashes.
+ */
+export function normalizeApiBaseUrl(raw?: string): string {
+	if (!raw) return '';
+	return raw.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Builds an API URL using an optional `VITE_API_BASE_URL` override (same-origin relative by default).
+ */
+export function buildApiUrl(path: string, apiBaseUrl?: string): string {
+	const normalizedBase = normalizeApiBaseUrl(apiBaseUrl);
+	const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+	return `${normalizedBase}${normalizedPath}`;
+}
+
+/**
+ * Resolves a node `rpcUrl` to a full absolute URL suitable for Clause IDE and `curl`.
+ * Preserves already-absolute URLs as returned by the control plane.
+ */
+export function resolveAbsoluteRpcUrl(
+	rpcUrl: string,
+	origin?: string,
+	apiBaseUrl?: string
+): string {
+	const trimmed = rpcUrl.trim();
+	if (/^https?:\/\//i.test(trimmed)) {
+		return trimmed;
+	}
+	const base = normalizeApiBaseUrl(apiBaseUrl) || normalizeApiBaseUrl(origin);
+	if (!base) {
+		return trimmed;
+	}
+	return `${base}${trimmed.startsWith('/') ? trimmed : `/${trimmed}`}`;
+}
+
+/**
+ * Escapes a value for safe single-quoted inclusion in POSIX shells.
+ */
+export function escapeShellSingleQuoted(value: string): string {
+	return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Builds a copyable `curl` snippet calling `paranoid_getContractProtocol`.
+ */
+export function buildCurlSnippet(rpcUrl: string, token: string): string {
+	const payload = '{"jsonrpc":"2.0","id":1,"method":"paranoid_getContractProtocol","params":[]}';
+	return [
+		`curl -sS -X POST ${escapeShellSingleQuoted(rpcUrl)} \\`,
+		`  -H ${escapeShellSingleQuoted(`Authorization: Bearer ${token}`)} \\`,
+		`  -H 'Content-Type: application/json' \\`,
+		`  -d '${payload}'`
+	].join('\n');
+}
+
+/**
+ * Maps canonical `NodeStatus` + `synced` flag to badge text, color tone, and icon.
+ */
+export function getStatusDisplay(status: NodeStatus, synced: boolean): StatusDisplay {
+	switch (status) {
+		case 'provisioning':
+			return {
+				label: 'Provisioning',
+				tone: 'amber',
+				icon: 'spinner',
+				description: 'Container is starting and running hardware checks.'
+			};
+		case 'running':
+			if (synced) {
+				return {
+					label: 'Synced',
+					tone: 'emerald',
+					icon: 'check',
+					description: 'Node is running and synced to the chain tip.'
+				};
+			}
+			return {
+				label: 'Running',
+				tone: 'sky',
+				icon: 'pulse',
+				description: 'Node is running and catching up with peers.'
+			};
+		case 'error':
+			return {
+				label: 'Error',
+				tone: 'rose',
+				icon: 'warning',
+				description: 'Node reported a runtime or upstream RPC error.'
+			};
+		case 'destroyed':
+			return {
+				label: 'Destroyed',
+				tone: 'zinc',
+				icon: 'stop',
+				description: 'This node has been destroyed and its volume removed.'
+			};
+	}
+}
+
+/**
+ * Detects whether the control plane appears to be running in mock mode from `/health`.
+ */
+export function isMockMode(health: HealthResponse | null): boolean {
+	if (!health?.hardwareCheckMessage) return false;
+	return /(?:^|[^a-z0-9])mock(?:[^a-z0-9]|$)/i.test(health.hardwareCheckMessage);
+}
+
+/**
+ * Parses a safe download filename from `Content-Disposition`, with a deterministic fallback.
+ */
+export function extractBackupFilename(
+	contentDisposition: string | null,
+	nodeId: string,
+	includeWallet: boolean
+): string {
+	if (contentDisposition) {
+		const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;\s]+)/i);
+		if (utf8Match?.[1]) {
+			try {
+				const decoded = sanitizeFilename(decodeURIComponent(utf8Match[1]));
+				if (decoded) return decoded;
+			} catch {
+				// Fall through to plain filename or default
+			}
+		}
+		const plainMatch = contentDisposition.match(/filename="([^"]+)"|filename=([^;\s]+)/i);
+		const candidate = plainMatch?.[1] ?? plainMatch?.[2];
+		if (candidate) {
+			const sanitized = sanitizeFilename(candidate);
+			if (sanitized) return sanitized;
+		}
+	}
+	const safeId = sanitizeFilename(nodeId) || 'node';
+	const suffix = includeWallet ? '-with-wallet' : '';
+	return `noid-node-${safeId}${suffix}.tar.gz`;
+}
+
+function sanitizeFilename(raw: string): string {
+	return raw
+		.replace(/[\r\n\0]/g, '')
+		.replace(/[/\\]/g, '')
+		.trim();
+}
+
+/**
+ * Validates raw user input for the TTL hours numeric field using shared contract bounds.
+ */
+export function validateTtlInput(raw: string): {
+	valid: boolean;
+	value: number | null;
+	error: string | null;
+} {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return {
+			valid: false,
+			value: null,
+			error: `Enter a whole number between ${MIN_NODE_TTL_HOURS} and ${MAX_NODE_TTL_HOURS}.`
+		};
+	}
+	if (!/^\d+$/.test(trimmed)) {
+		return {
+			valid: false,
+			value: null,
+			error: `TTL must be a whole number of hours (${MIN_NODE_TTL_HOURS}–${MAX_NODE_TTL_HOURS}).`
+		};
+	}
+	const parsed = Number(trimmed);
+	const result = validateTtlHours(parsed);
+	if (!result.ok) {
+		return { valid: false, value: null, error: result.error };
+	}
+	return { valid: true, value: result.ttlHours, error: null };
+}
