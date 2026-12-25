@@ -183,16 +183,22 @@ export function buildCurlSnippet(rpcUrl: string, token: string): string {
 }
 
 /**
- * Maps canonical `NodeStatus` + `synced` flag to badge text, color tone, and icon.
+ * Maps canonical `NodeStatus`, `synced`, and optional chain metrics to badge text, tone, icon,
+ * and an accurate status description.
  */
-export function getStatusDisplay(status: NodeStatus, synced: boolean): StatusDisplay {
+export function getStatusDisplay(
+	status: NodeStatus,
+	synced: boolean,
+	blockHeight?: number | null,
+	peers?: number | null
+): StatusDisplay {
 	switch (status) {
 		case 'provisioning':
 			return {
 				label: 'Provisioning',
 				tone: 'amber',
 				icon: 'spinner',
-				description: 'Container is starting and running hardware checks.'
+				description: 'Container is starting up.'
 			};
 		case 'running':
 			if (synced) {
@@ -200,14 +206,23 @@ export function getStatusDisplay(status: NodeStatus, synced: boolean): StatusDis
 					label: 'Synced',
 					tone: 'emerald',
 					icon: 'check',
-					description: 'Node is running and synced to the chain tip.'
+					description: 'Node is synced and ready.'
+				};
+			}
+			if (blockHeight === null && peers === null) {
+				return {
+					label: 'Running',
+					tone: 'sky',
+					icon: 'pulse',
+					description:
+						'Node is initializing (first boot can take ~1 minute before RPC responds).'
 				};
 			}
 			return {
 				label: 'Running',
 				tone: 'sky',
 				icon: 'pulse',
-				description: 'Node is running and catching up with peers.'
+				description: 'Node is syncing with peers (RPC derivation is available now).'
 			};
 		case 'error':
 			return {

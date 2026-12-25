@@ -13,6 +13,33 @@ export const BACKUP_STATE_PATHS = [
   'native-media',
 ] as const;
 
+/**
+ * Transient sync caches and lockfiles excluded from full backups (`?include_wallet=1`).
+ */
+export const BACKUP_FULL_EXCLUDES = [
+  './snapshot-header-staging',
+  './snapshot-staging',
+  './snapshot-exports',
+  './mdbx.lck',
+] as const;
+
+const LIST_EXISTING_STATE_PATHS_SCRIPT =
+  'cd /data || exit 1; for p in "$@"; do if [ -e "$p" ]; then printf "%s\\n" "$p"; fi; done';
+
+const STREAM_EXISTING_STATE_TAR_SCRIPT = [
+  'cd /data || exit 1',
+  'n=$#',
+  'i=0',
+  'while [ "$i" -lt "$n" ]; do',
+  '  p=$1',
+  '  shift',
+  '  if [ -e "$p" ]; then set -- "$@" "$p"; fi',
+  '  i=$((i + 1))',
+  'done',
+  'if [ "$#" -eq 0 ]; then exec tar -czf - -T /dev/null; fi',
+  'exec tar -C /data -czf - -- "$@"',
+].join('\n');
+
 const SAFE_DOCKER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
 const SAFE_ENV_VALUE_RE = /^[^\x00-\x1f\x7f]+$/;
@@ -527,23 +554,59 @@ export class DockerClient {
   }
 
   /**
+   * Lists the paths from `BACKUP_STATE_PATHS` that currently exist under `/data`.
+   * Passes the fixed path list as positional arguments (no string interpolation).
+   */
+  async listExistingBackupStatePaths(containerIdOrName: string): Promise<string[]> {
+    assertSafeDockerName(containerIdOrName, 'container identifier');
+    const { stdout } = await this.runner.exec(
+      ['exec', containerIdOrName, 'sh', '-c', LIST_EXISTING_STATE_PATHS_SCRIPT, '_', ...BACKUP_STATE_PATHS],
+      { timeoutMs: CLI_STATUS_TIMEOUT_MS },
+    );
+    return stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  }
+
+  /**
+   * Returns true if at least one default backup state path exists under `/data`.
+   */
+  async hasBackupState(containerIdOrName: string): Promise<boolean> {
+    const existing = await this.listExistingBackupStatePaths(containerIdOrName);
+    return existing.length > 0;
+  }
+
+  /**
    * Streams a `.tar.gz` archive from `/data` inside the container.
-   * By default (`includeWallet === false`), strictly archives only contract/receipt state
-   * (`BACKUP_STATE_PATHS`), excluding `wallet.key` and `p2p_identity.key`.
+   * By default (`includeWallet === false`), checks inside the container which paths from
+   * `BACKUP_STATE_PATHS` actually exist and archives only those (or emits a valid empty
+   * gzipped tar when none exist), strictly excluding `wallet.key` and `p2p_identity.key`
+   * with zero `Cannot stat` stderr warnings.
+   * When `includeWallet === true`, archives `.` while excluding transient sync staging
+   * directories and `mdbx.lck`.
    */
   streamBackupTar(containerIdOrName: string, includeWallet = false): DockerSpawnResult {
     assertSafeDockerName(containerIdOrName, 'container identifier');
     const args = includeWallet
-      ? ['exec', containerIdOrName, 'tar', '-C', '/data', '-czf', '-', '.']
-      : [
+      ? [
           'exec',
           containerIdOrName,
           'tar',
-          '--ignore-failed-read',
+          ...BACKUP_FULL_EXCLUDES.map((pattern) => `--exclude=${pattern}`),
           '-C',
           '/data',
           '-czf',
           '-',
+          '.',
+        ]
+      : [
+          'exec',
+          containerIdOrName,
+          'sh',
+          '-c',
+          STREAM_EXISTING_STATE_TAR_SCRIPT,
+          '_',
           ...BACKUP_STATE_PATHS,
         ];
     return this.runner.spawn(args);

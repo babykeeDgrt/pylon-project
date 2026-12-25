@@ -35,7 +35,8 @@ export interface NodesRouteDeps {
   provisioner: Pick<
     NodeProvisionerService,
     'createNode' | 'getStatus' | 'openBackupStream' | 'destroyNode'
-  >;
+  > &
+    Partial<Pick<NodeProvisionerService, 'hasBackupState'>>;
   now?: () => number;
   nodesRateLimiter?: RateLimiter;
   createNodeRateLimiter?: RateLimiter;
@@ -74,9 +75,11 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono {
     exposeHeaders: [
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
+      'X-RateLimit-Reset',
       'Retry-After',
       'Content-Disposition',
       'X-Noid-Backup-Includes-Wallet',
+      'X-Noid-Backup-Empty',
     ],
   });
 
@@ -217,7 +220,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono {
     }
   });
 
-  router.get('/api/nodes/:id/backup', (c) => {
+  router.get('/api/nodes/:id/backup', async (c) => {
     const auth = authenticateNode(c, c.req.param('id'));
     if (!auth.ok) {
       return c.json({ error: auth.error }, auth.status);
@@ -226,9 +229,20 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono {
     const includeWallet = c.req.query('include_wallet') === '1';
 
     try {
+      let isEmpty = false;
+      if (!includeWallet && deps.provisioner.hasBackupState) {
+        isEmpty = !(await deps.provisioner.hasBackupState(auth.node.id));
+      }
+
       const backup = deps.provisioner.openBackupStream(auth.node.id, includeWallet);
-      // Guard against unhandled rejection if the client disconnects mid-stream.
-      void backup.done.catch(() => {});
+      // Log any tar exit errors (e.g. live file changed during full backup) without
+      // triggering an unhandled rejection if the client disconnects mid-stream.
+      void backup.done.catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[backup] node=${auth.node.id} includeWallet=${includeWallet} stream exited with error: ${message}`,
+        );
+      });
 
       const safeId = sanitizeFilenameSegment(auth.node.id);
       const filename = includeWallet
@@ -241,6 +255,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono {
           'Content-Type': 'application/gzip',
           'Content-Disposition': `attachment; filename="${filename}"`,
           'X-Noid-Backup-Includes-Wallet': includeWallet ? 'true' : 'false',
+          'X-Noid-Backup-Empty': isEmpty ? 'true' : 'false',
           'Cache-Control': 'no-store',
         },
       });

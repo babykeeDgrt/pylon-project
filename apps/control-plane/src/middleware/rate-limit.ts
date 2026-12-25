@@ -211,6 +211,7 @@ export function extractClientIp(c: Context, options: ClientIpOptions = {}): stri
 export function applyRateLimitHeaders(headers: Headers, result: RateLimitResult): void {
   headers.set('X-RateLimit-Limit', String(result.limit));
   headers.set('X-RateLimit-Remaining', String(result.remaining));
+  headers.set('X-RateLimit-Reset', String(Math.ceil(result.resetAtMs / 1000)));
   if (!result.allowed) {
     headers.set('Retry-After', String(Math.max(1, result.retryAfterSeconds)));
   }

@@ -218,6 +218,17 @@ export class NodeProvisionerService {
     return pollNodeStatus(node, this.docker, this.fetchImpl);
   }
 
+  async hasBackupState(nodeId: string): Promise<boolean> {
+    const node = this.repo.findById(nodeId);
+    if (!node || node.status === 'destroyed' || Date.parse(node.expiresAt) <= this.now().getTime()) {
+      throw new NodeNotFoundError(nodeId);
+    }
+    if (node.status !== 'running' || !node.containerId) {
+      throw new NodeNotReadyError(nodeId);
+    }
+    return this.docker.hasBackupState(node.containerId);
+  }
+
   openBackupStream(nodeId: string, includeWallet = false): BackupStreamResult {
     const node = this.repo.findById(nodeId);
     if (!node || node.status === 'destroyed' || Date.parse(node.expiresAt) <= this.now().getTime()) {

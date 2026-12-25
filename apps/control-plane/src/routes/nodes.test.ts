@@ -20,6 +20,7 @@ function createHarness(options: {
   allowedOrigins?: readonly string[];
   apiNodesRateLimitPerMin?: number;
   apiCreateNodeRateLimitPerHour?: number;
+  existingBackupPaths?: readonly string[];
   now?: () => number;
   fetchImpl?: typeof fetch;
 } = {}) {
@@ -47,6 +48,10 @@ function createHarness(options: {
           ]),
           stderr: '',
         };
+      }
+      if (args[0] === 'exec' && args[2] === 'sh') {
+        const paths = options.existingBackupPaths ?? [];
+        return { stdout: paths.length > 0 ? `${paths.join('\n')}\n` : '', stderr: '' };
       }
       return { stdout: '', stderr: '' };
     },
@@ -297,7 +302,7 @@ describe('/api/nodes routes', () => {
   });
 
   it('streams backup tarballs excluding keys by default and including . only when include_wallet=1', async () => {
-    const { app, dockerCalls } = setup();
+    const { app, dockerCalls } = setup({ existingBackupPaths: ['wallet.receipts'] });
 
     const createRes = await app.request('/api/nodes', { method: 'POST' });
     const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
@@ -310,14 +315,20 @@ describe('/api/nodes routes', () => {
     expect(defRes.status).toBe(200);
     expect(defRes.headers.get('content-type')).toBe('application/gzip');
     expect(defRes.headers.get('x-noid-backup-includes-wallet')).toBe('false');
+    expect(defRes.headers.get('x-noid-backup-empty')).toBe('false');
     expect(defRes.headers.get('content-disposition')).toBe(
       `attachment; filename="noid-node-${nodeId}-backup.tar.gz"`,
     );
     expect(defRes.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+    expect(defRes.headers.get('access-control-expose-headers')).toContain('X-RateLimit-Reset');
+    expect(defRes.headers.get('access-control-expose-headers')).toContain('X-Noid-Backup-Empty');
     expect(defRes.headers.get('x-ratelimit-limit')).toBe('30');
+    expect(defRes.headers.get('x-ratelimit-reset')).toMatch(/^\d+$/);
     expect(await defRes.text()).toBe('state-backup-bytes');
 
     const defSpawn = dockerCalls.filter((c) => c.kind === 'spawn').at(-1);
+    expect(defSpawn?.args.slice(2, 4)).toEqual(['sh', '-c']);
+    expect(defSpawn?.args).not.toContain('--ignore-failed-read');
     expect(defSpawn?.args).not.toContain('wallet.key');
     expect(defSpawn?.args).not.toContain('p2p_identity.key');
     expect(defSpawn?.args).not.toContain('.');
@@ -327,19 +338,46 @@ describe('/api/nodes routes', () => {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(strictRes.headers.get('x-noid-backup-includes-wallet')).toBe('false');
+    expect(strictRes.headers.get('x-noid-backup-empty')).toBe('false');
 
     const fullRes = await app.request(`/api/nodes/${nodeId}/backup?include_wallet=1`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(fullRes.status).toBe(200);
     expect(fullRes.headers.get('x-noid-backup-includes-wallet')).toBe('true');
+    expect(fullRes.headers.get('x-noid-backup-empty')).toBe('false');
     expect(fullRes.headers.get('content-disposition')).toBe(
       `attachment; filename="noid-node-${nodeId}-full-backup.tar.gz"`,
     );
     expect(await fullRes.text()).toBe('full-backup-bytes');
 
     const fullSpawn = dockerCalls.filter((c) => c.kind === 'spawn').at(-1);
+    expect(fullSpawn?.args).toContain('--exclude=./snapshot-header-staging');
+    expect(fullSpawn?.args).toContain('--exclude=./snapshot-staging');
+    expect(fullSpawn?.args).toContain('--exclude=./snapshot-exports');
+    expect(fullSpawn?.args).toContain('--exclude=./mdbx.lck');
     expect(fullSpawn?.args).toContain('.');
+  });
+
+  it('sets X-Noid-Backup-Empty: true on default backup when no state paths exist', async () => {
+    const { app } = setup({ existingBackupPaths: [] });
+
+    const createRes = await app.request('/api/nodes', { method: 'POST' });
+    const { nodeId, token } = (await createRes.json()) as { nodeId: string; token: string };
+
+    const emptyRes = await app.request(`/api/nodes/${nodeId}/backup`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.headers.get('x-noid-backup-includes-wallet')).toBe('false');
+    expect(emptyRes.headers.get('x-noid-backup-empty')).toBe('true');
+
+    const fullRes = await app.request(`/api/nodes/${nodeId}/backup?include_wallet=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get('x-noid-backup-includes-wallet')).toBe('true');
+    expect(fullRes.headers.get('x-noid-backup-empty')).toBe('false');
   });
 
   it('destroys node, removes container + volume, and returns 404 on repeat DELETE', async () => {

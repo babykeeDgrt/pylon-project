@@ -26,7 +26,14 @@ export interface CorsPolicy {
 
 const DEFAULT_ALLOW_METHODS = ['GET', 'POST', 'DELETE', 'OPTIONS'] as const;
 const DEFAULT_ALLOW_HEADERS = ['Authorization', 'Content-Type'] as const;
-const DEFAULT_EXPOSE_HEADERS = ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'] as const;
+const DEFAULT_EXPOSE_HEADERS = [
+  'X-RateLimit-Limit',
+  'X-RateLimit-Remaining',
+  'X-RateLimit-Reset',
+  'Retry-After',
+  'X-Noid-Backup-Empty',
+  'X-Noid-Backup-Includes-Wallet',
+] as const;
 const DEFAULT_MAX_AGE_SECONDS = 600;
 
 function normalizeOrigin(raw: string): string {

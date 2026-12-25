@@ -174,7 +174,12 @@ export function createRpcRoute(deps: RpcRouteDeps): Hono {
     allowedOrigins: deps.config.allowedOrigins,
     allowMethods: ['POST', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
-    exposeHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'],
+    exposeHeaders: [
+      'X-RateLimit-Limit',
+      'X-RateLimit-Remaining',
+      'X-RateLimit-Reset',
+      'Retry-After',
+    ],
   });
 
   const ipLimiter =

@@ -163,16 +163,22 @@ describe('RateLimiter & middleware', () => {
     );
     app.get('/api/nodes/test', (c) => c.json({ ok: true }));
 
+    const expectedReset = String(Math.ceil((BASE_TIME_MS + 60_000) / 1000));
     const ok = await app.request('/api/nodes/test');
     expect(ok.status).toBe(200);
     expect(ok.headers.get('X-RateLimit-Limit')).toBe('1');
     expect(ok.headers.get('X-RateLimit-Remaining')).toBe('0');
+    expect(ok.headers.get('X-RateLimit-Reset')).toBe(expectedReset);
+    expect(Number(ok.headers.get('X-RateLimit-Reset'))).toBeGreaterThan(
+      Math.floor(BASE_TIME_MS / 1000),
+    );
 
     current += 10_000;
     const blocked = await app.request('/api/nodes/test');
     expect(blocked.status).toBe(429);
     expect(blocked.headers.get('X-RateLimit-Limit')).toBe('1');
     expect(blocked.headers.get('X-RateLimit-Remaining')).toBe('0');
+    expect(blocked.headers.get('X-RateLimit-Reset')).toBe(expectedReset);
     expect(blocked.headers.get('Retry-After')).toBe('50');
   });
 });
@@ -198,6 +204,13 @@ describe('createCorsMiddleware', () => {
     expect(preflightOk.headers.get('Vary')).toBe('Origin');
     expect(preflightOk.headers.get('Access-Control-Allow-Headers')).toContain('Authorization');
     expect(preflightOk.headers.get('Access-Control-Allow-Headers')).toContain('Content-Type');
+    const exposed = preflightOk.headers.get('Access-Control-Expose-Headers') ?? '';
+    expect(exposed).toContain('X-RateLimit-Limit');
+    expect(exposed).toContain('X-RateLimit-Remaining');
+    expect(exposed).toContain('X-RateLimit-Reset');
+    expect(exposed).toContain('Retry-After');
+    expect(exposed).toContain('X-Noid-Backup-Empty');
+    expect(exposed).toContain('X-Noid-Backup-Includes-Wallet');
 
     const preflightBad = await app.request('/api/ping', {
       method: 'OPTIONS',
@@ -231,6 +244,7 @@ describe('createRpcRoute', () => {
     expect(allowed.headers.get('Vary')).toBe('Origin');
     expect(allowed.headers.get('Access-Control-Allow-Methods')).toBe('POST, OPTIONS');
     expect(allowed.headers.get('Access-Control-Allow-Headers')).toBe('Authorization, Content-Type');
+    expect(allowed.headers.get('Access-Control-Expose-Headers')).toContain('X-RateLimit-Reset');
 
     const noOrigin = await app.request(`/rpc/${node.id}`, { method: 'OPTIONS' });
     expect(noOrigin.status).toBe(204);
@@ -587,13 +601,17 @@ describe('createRpcRoute', () => {
       }),
     );
 
-    expect((await ipApp.request(`/rpc/${node.id}`, { method: 'POST', headers, body })).status).toBe(200);
+    const expectedReset = String(Math.ceil((BASE_TIME_MS + 60_000) / 1000));
+    const ok1 = await ipApp.request(`/rpc/${node.id}`, { method: 'POST', headers, body });
+    expect(ok1.status).toBe(200);
+    expect(ok1.headers.get('X-RateLimit-Reset')).toBe(expectedReset);
     expect((await ipApp.request(`/rpc/${node.id}`, { method: 'POST', headers, body })).status).toBe(200);
     current += 5_000;
     const ipBlocked = await ipApp.request(`/rpc/${node.id}`, { method: 'POST', headers, body });
     expect(ipBlocked.status).toBe(429);
     expect(ipBlocked.headers.get('X-RateLimit-Limit')).toBe('2');
     expect(ipBlocked.headers.get('X-RateLimit-Remaining')).toBe('0');
+    expect(ipBlocked.headers.get('X-RateLimit-Reset')).toBe(expectedReset);
     expect(ipBlocked.headers.get('Retry-After')).toBe('55');
 
     // Per-node limit of 2 across distinct client IPs
@@ -618,6 +636,7 @@ describe('createRpcRoute', () => {
     expect(nodeBlocked.status).toBe(429);
     expect(nodeBlocked.headers.get('X-RateLimit-Limit')).toBe('2');
     expect(nodeBlocked.headers.get('X-RateLimit-Remaining')).toBe('0');
+    expect(nodeBlocked.headers.get('X-RateLimit-Reset')).toBe(expectedReset);
     expect(nodeBlocked.headers.get('Retry-After')).toBe('40');
   });
 

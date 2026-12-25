@@ -53,16 +53,51 @@ describe('API client security & headers', () => {
 			})
 		);
 
-		const { blob, filename } = await downloadNodeBackup('n1', 'secret-token', true, {
-			fetchImpl: mockFetch
-		});
+		const { blob, filename, includesWallet, isEmpty } = await downloadNodeBackup(
+			'n1',
+			'secret-token',
+			true,
+			{
+				fetchImpl: mockFetch
+			}
+		);
 
 		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
 		expect(url).toBe('/api/nodes/n1/backup?include_wallet=1');
 		expect(url).not.toContain('secret-token');
 		expect((init.headers as Record<string, string>).Authorization).toBe('Bearer secret-token');
 		expect(filename).toBe('n1.tar.gz');
+		expect(includesWallet).toBe(true);
+		expect(isEmpty).toBe(false);
 		expect(blob.size).toBe(3);
+	});
+
+	it('parses X-Noid-Backup-Empty header for default backups', async () => {
+		const emptyFetch = vi.fn().mockResolvedValue(
+			new Response(new Uint8Array([31, 139]), {
+				status: 200,
+				headers: {
+					'content-type': 'application/gzip',
+					'content-disposition': 'attachment; filename="n1.tar.gz"',
+					'x-noid-backup-empty': 'true'
+				}
+			})
+		);
+		const emptyRes = await downloadNodeBackup('n1', 'tok', false, { fetchImpl: emptyFetch });
+		expect(emptyRes.includesWallet).toBe(false);
+		expect(emptyRes.isEmpty).toBe(true);
+
+		const falseFetch = vi.fn().mockResolvedValue(
+			new Response(new Uint8Array([31, 139, 8]), {
+				status: 200,
+				headers: {
+					'content-type': 'application/gzip',
+					'x-noid-backup-empty': 'false'
+				}
+			})
+		);
+		const falseRes = await downloadNodeBackup('n1', 'tok', false, { fetchImpl: falseFetch });
+		expect(falseRes.isEmpty).toBe(false);
 	});
 
 	it('parses HealthResponse even on HTTP 503', async () => {

@@ -41,6 +41,7 @@
 	let includeWallet = $state(false);
 	let backingUp = $state(false);
 	let backupError = $state<string | null>(null);
+	let backupNotice = $state<string | null>(null);
 
 	let confirmingDestroy = $state(false);
 	let destroying = $state(false);
@@ -56,7 +57,12 @@
 		nodeGone
 			? getStatusDisplay('destroyed', false)
 			: nodeStatus
-				? getStatusDisplay(nodeStatus.status, nodeStatus.synced)
+				? getStatusDisplay(
+						nodeStatus.status,
+						nodeStatus.synced,
+						nodeStatus.blockHeight,
+						nodeStatus.peers
+					)
 				: getStatusDisplay('provisioning', false)
 	);
 	let absoluteRpcUrl = $derived(
@@ -156,14 +162,22 @@
 	async function handleBackup() {
 		backingUp = true;
 		backupError = null;
+		backupNotice = null;
 		try {
-			const { blob, filename } = await downloadNodeBackup(
+			const { blob, filename, includesWallet, isEmpty } = await downloadNodeBackup(
 				session.nodeId,
 				session.token,
 				includeWallet
 			);
 			triggerBlobDownload(blob, filename);
-			onAnnounce(`Backup download started: ${filename}`);
+			if (!includesWallet && isEmpty) {
+				const notice =
+					'No receipts, labels, or contract state exist on this node yet — the downloaded archive is empty.';
+				backupNotice = notice;
+				onAnnounce(notice);
+			} else {
+				onAnnounce(`Backup download started: ${filename}`);
+			}
 		} catch (err) {
 			const message =
 				err instanceof ApiError ? err.message : 'Failed to download backup archive.';
@@ -417,7 +431,11 @@
 					<h2 class="text-base font-semibold text-zinc-100">Backup Archive</h2>
 					<p class="mt-1 text-xs leading-relaxed text-zinc-400">
 						Downloads a <code class="font-mono text-zinc-300">.tar.gz</code> snapshot containing
-						contract journals and receipts using an authenticated header request.
+						contract journals and receipts using an authenticated header request. Transient sync
+						caches and lockfiles (<code class="font-mono text-zinc-300">snapshot-header-staging</code>,
+						<code class="font-mono text-zinc-300">snapshot-staging</code>,
+						<code class="font-mono text-zinc-300">snapshot-exports</code>,
+						<code class="font-mono text-zinc-300">mdbx.lck</code>) are excluded.
 					</p>
 				</div>
 
@@ -428,6 +446,10 @@
 							data-testid="include-wallet-toggle"
 							type="checkbox"
 							bind:checked={includeWallet}
+							onchange={() => {
+								backupNotice = null;
+								backupError = null;
+							}}
 							aria-describedby={includeWallet ? 'include-wallet-warning-text' : undefined}
 							class="mt-0.5 h-4 w-4 rounded border-zinc-600 bg-zinc-900 accent-amber-400"
 						/>
@@ -446,11 +468,22 @@
 							<Icon name="warning" class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
 							<span>
 								<strong>Unencrypted spending secret:</strong> store this archive securely and do
-								not share it.
+								not share it. Transient sync caches and lockfiles remain excluded.
 							</span>
 						</p>
 					{/if}
 				</div>
+
+				{#if backupNotice}
+					<p
+						data-testid="backup-notice"
+						role="status"
+						class="flex items-start gap-2 rounded-md border border-sky-500/40 bg-sky-950/40 p-2.5 text-xs text-sky-100"
+					>
+						<Icon name="pulse" class="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+						<span>{backupNotice}</span>
+					</p>
+				{/if}
 
 				{#if backupError}
 					<p

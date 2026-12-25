@@ -205,12 +205,19 @@ export async function fetchNodeStatus(
 	return (await response.json()) as NodeStatusResponse;
 }
 
+export interface DownloadBackupResult {
+	blob: Blob;
+	filename: string;
+	includesWallet: boolean;
+	isEmpty: boolean;
+}
+
 export async function downloadNodeBackup(
 	nodeId: string,
 	token: string,
 	includeWallet: boolean,
 	options: ApiRequestOptions = {}
-): Promise<{ blob: Blob; filename: string }> {
+): Promise<DownloadBackupResult> {
 	const doFetch = resolveFetch(options.fetchImpl);
 	const query = includeWallet ? '?include_wallet=1' : '';
 	// SECURITY: bearer token is sent exclusively in the Authorization header, never in the URL.
@@ -247,8 +254,9 @@ export async function downloadNodeBackup(
 		nodeId,
 		includeWallet
 	);
+	const isEmpty = response.headers.get('x-noid-backup-empty') === 'true';
 	const blob = await response.blob();
-	return { blob, filename };
+	return { blob, filename, includesWallet: includeWallet, isEmpty };
 }
 
 export async function destroyNode(

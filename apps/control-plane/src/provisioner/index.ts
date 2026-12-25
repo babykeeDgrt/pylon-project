@@ -1,5 +1,6 @@
 export {
   BACKUP_STATE_PATHS,
+  BACKUP_FULL_EXCLUDES,
   DockerClient,
   createDockerClient,
   defaultDockerRunner,

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createNodesRepository, type NodesRepository } from '../db/nodes-repository.js';
 import {
+  BACKUP_FULL_EXCLUDES,
   BACKUP_STATE_PATHS,
   createDockerClient,
   createNodeProvisionerService,
@@ -237,34 +238,62 @@ describe('DockerClient', () => {
     expect(info).toEqual({ running: true, status: 'running', internalIp: '172.18.0.42' });
   });
 
-  it('streams only state paths by default and excludes wallet.key / p2p_identity.key', async () => {
-    const { runner, calls } = createMockRunner();
+  it('streams only existing state paths by default and excludes wallet.key / p2p_identity.key', async () => {
+    const { runner, calls } = createMockRunner((args) => {
+      if (args[0] === 'exec' && args[2] === 'sh') {
+        return { stdout: 'wallet.receipts\nnative-media\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    });
     const docker = createDockerClient(runner);
 
-    docker.streamBackupTar('parano1d-abc', false);
-    const args = calls[0]?.args ?? [];
-    expect(args).toEqual([
-      'exec',
-      'parano1d-abc',
-      'tar',
-      '--ignore-failed-read',
-      '-C',
-      '/data',
-      '-czf',
-      '-',
-      ...BACKUP_STATE_PATHS,
+    expect(await docker.listExistingBackupStatePaths('parano1d-abc')).toEqual([
+      'wallet.receipts',
+      'native-media',
     ]);
+    expect(await docker.hasBackupState('parano1d-abc')).toBe(true);
+
+    docker.streamBackupTar('parano1d-abc', false);
+    const spawnCall = calls.find((c) => c.kind === 'spawn');
+    const args = spawnCall?.args ?? [];
+    expect(args.slice(0, 4)).toEqual(['exec', 'parano1d-abc', 'sh', '-c']);
+    expect(args[4]).toContain('tar -czf - -T /dev/null');
+    expect(args[4]).toContain('tar -C /data -czf - -- "$@"');
+    expect(args.slice(5)).toEqual(['_', ...BACKUP_STATE_PATHS]);
+    expect(args).not.toContain('--ignore-failed-read');
     expect(args).not.toContain('.');
     expect(args).not.toContain('wallet.key');
     expect(args).not.toContain('p2p_identity.key');
   });
 
-  it('streams full /data archive when includeWallet is true', () => {
+  it('reports hasBackupState false when no state paths exist', async () => {
+    const { runner } = createMockRunner(() => ({ stdout: '', stderr: '' }));
+    const docker = createDockerClient(runner);
+
+    expect(await docker.listExistingBackupStatePaths('parano1d-abc')).toEqual([]);
+    expect(await docker.hasBackupState('parano1d-abc')).toBe(false);
+  });
+
+  it('streams full /data archive excluding transient sync caches and lockfile when includeWallet is true', () => {
     const { runner, calls } = createMockRunner();
     const docker = createDockerClient(runner);
 
     docker.streamBackupTar('parano1d-abc', true);
-    expect(calls[0]?.args).toEqual(['exec', 'parano1d-abc', 'tar', '-C', '/data', '-czf', '-', '.']);
+    expect(calls[0]?.args).toEqual([
+      'exec',
+      'parano1d-abc',
+      'tar',
+      ...BACKUP_FULL_EXCLUDES.map((pattern) => `--exclude=${pattern}`),
+      '-C',
+      '/data',
+      '-czf',
+      '-',
+      '.',
+    ]);
+    expect(calls[0]?.args).toContain('--exclude=./snapshot-header-staging');
+    expect(calls[0]?.args).toContain('--exclude=./snapshot-staging');
+    expect(calls[0]?.args).toContain('--exclude=./snapshot-exports');
+    expect(calls[0]?.args).toContain('--exclude=./mdbx.lck');
   });
 
   it('parses CLI status JSON and peers fallback defensively', async () => {
@@ -545,7 +574,7 @@ describe('NodeProvisionerService', () => {
     const backup = service.openBackupStream('test-uuid-1', false);
     await backup.done;
     const spawnCall = calls.find((c) => c.kind === 'spawn');
-    expect(spawnCall?.args).toContain('--ignore-failed-read');
+    expect(spawnCall?.args.slice(0, 4)).toEqual(['exec', 'cid-abc', 'sh', '-c']);
 
     const destroyed = await service.destroyNode('test-uuid-1');
     expect(destroyed).toBe(true);

@@ -97,10 +97,24 @@ describe('parseActiveNodeSession', () => {
 });
 
 describe('getStatusDisplay', () => {
-	it('distinguishes Running vs Synced when node status is running', () => {
-		expect(getStatusDisplay('provisioning', false).label).toBe('Provisioning');
-		expect(getStatusDisplay('running', false).label).toBe('Running');
-		expect(getStatusDisplay('running', true).label).toBe('Synced');
+	it('distinguishes Provisioning, Initializing, Syncing, Synced, Error, and Destroyed', () => {
+		const provisioning = getStatusDisplay('provisioning', false);
+		expect(provisioning.label).toBe('Provisioning');
+		expect(provisioning.description).toBe('Container is starting up.');
+		expect(provisioning.description).not.toContain('hardware check');
+
+		const initializing = getStatusDisplay('running', false, null, null);
+		expect(initializing.label).toBe('Running');
+		expect(initializing.description).toContain('initializing');
+
+		const syncing = getStatusDisplay('running', false, 120, 3);
+		expect(syncing.label).toBe('Running');
+		expect(syncing.description).toContain('syncing with peers');
+
+		const synced = getStatusDisplay('running', true, 12345, 4);
+		expect(synced.label).toBe('Synced');
+		expect(synced.description).toBe('Node is synced and ready.');
+
 		expect(getStatusDisplay('error', false).label).toBe('Error');
 		expect(getStatusDisplay('destroyed', false).label).toBe('Destroyed');
 	});
