@@ -60,7 +60,8 @@ export type NodeProvisionerConfig = Pick<
   | 'rpcGatewayPort'
   | 'publicBaseUrl'
   | 'port'
->;
+> &
+  Partial<Pick<AppConfig, 'nodeMemoryLimit' | 'nodeCpuLimit'>>;
 
 export interface NodeProvisionerServiceDeps {
   config: NodeProvisionerConfig;
@@ -156,6 +157,8 @@ export class NodeProvisionerService {
         image,
         parano1dNetwork: this.config.parano1dNetwork,
         mock: this.config.parano1dMock,
+        memoryLimit: this.config.nodeMemoryLimit,
+        cpuLimit: this.config.nodeCpuLimit,
       });
 
       const inspect = await this.docker.inspectContainer(containerRef, this.config.dockerNetwork);

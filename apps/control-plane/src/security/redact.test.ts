@@ -59,6 +59,30 @@ describe('security/redact', () => {
     expect(result).toContain(longSnakeIdentifier);
   });
 
+  it('preserves libp2p Ed25519 peer IDs and lowercase 64-hex manifest hashes while still redacting them in secret contexts', () => {
+    const peerA = '12D3KooWAbCdEfGhJjKmNpQrStUvWxYz123456789abcdefghijk';
+    const peerB = '12D3KooW987654321ZyXwVuTsRqPnMkJhGfEdCbAabcdefghijk2';
+    const peerC = '12D3KooWMnPqRsTuVwXyZ123456789aBcDeFgHiJkLmNpQrStUvW';
+    const invalidBase58Peer = '12D3KooWAbCdEfGhIjKmNpQrStUvWxYz123456789abcdefghijk';
+    const manifestHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    // Sanity check exact 52-char base58btc shape
+    expect(peerA).toHaveLength(52);
+    expect(peerB).toHaveLength(52);
+    expect(peerC).toHaveLength(52);
+
+    const logLine = `peer=${peerA} relay=${peerB} from=${peerC} manifest=${manifestHash}`;
+    expect(redactSecrets(logLine)).toBe(logLine);
+
+    expect(redactSecrets(`peer=${invalidBase58Peer}`)).toBe('peer=[REDACTED]');
+    expect(redactSecrets(`peer=${peerA}`, [peerA])).toBe('peer=[REDACTED]');
+    expect(redactSecrets(`Authorization: Bearer ${peerA}`)).toBe(
+      'Authorization: Bearer [REDACTED]',
+    );
+    expect(redactSecrets(`Bearer ${peerA}`)).toBe('Bearer [REDACTED]');
+    expect(redactSecrets(`token=${peerA}&ok=1`)).toBe('token=[REDACTED]&ok=1');
+  });
+
   it('sanitizes multiline logs end-to-end with CRLF and trailing newline', () => {
     const nodeToken = 'secretToken_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
     const blockHash = '860e7045a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c';

@@ -44,7 +44,9 @@ const STREAM_EXISTING_STATE_TAR_SCRIPT = [
 const SAFE_DOCKER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
 const SAFE_ENV_VALUE_RE = /^[^\x00-\x1f\x7f]+$/;
-const SAFE_RESOURCE_LIMIT_RE = /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/;
+export const SAFE_RESOURCE_LIMIT_RE = /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/;
+export const DEFAULT_NODE_MEMORY_LIMIT = '2g';
+export const DEFAULT_NODE_CPU_LIMIT = '1';
 const MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const CLI_STATUS_TIMEOUT_MS = 5_000;
@@ -568,8 +570,8 @@ export class DockerClient {
       throw new Error(`Invalid PARANO1D_NETWORK value: "${String(opts.parano1dNetwork)}"`);
     }
 
-    const memoryLimit = opts.memoryLimit ?? '1g';
-    const cpuLimit = opts.cpuLimit ?? '1';
+    const memoryLimit = opts.memoryLimit ?? DEFAULT_NODE_MEMORY_LIMIT;
+    const cpuLimit = opts.cpuLimit ?? DEFAULT_NODE_CPU_LIMIT;
     if (!SAFE_RESOURCE_LIMIT_RE.test(memoryLimit)) {
       throw new Error(`Invalid Docker memory limit: "${memoryLimit}"`);
     }

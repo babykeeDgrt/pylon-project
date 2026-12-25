@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import type { NodeLogsResponse, NodeStatusResponse } from '@noid-cloud/shared';
 	import { ApiError, fetchNodeLogs } from '$lib/api';
 	import { formatMetric, formatTimestamp, type ActiveNodeSession } from '$lib/format';
@@ -24,7 +25,7 @@
 	let logsData = $state<NodeLogsResponse | null>(null);
 	let loading = $state(false);
 	let logsError = $state<string | null>(null);
-	let loadedOnce = $state(false);
+	let loadedOnce = false;
 
 	let metrics = $derived(nodeStatus?.metrics);
 
@@ -55,8 +56,17 @@
 	$effect(() => {
 		if (!isActive || loadedOnce || nodeGone) return;
 		const controller = new AbortController();
-		loadLogs(controller.signal);
-		return () => controller.abort();
+		let completed = false;
+		untrack(() => {
+			void loadLogs(controller.signal).finally(() => {
+				completed = true;
+			});
+		});
+		return () => {
+			if (!completed) {
+				controller.abort();
+			}
+		};
 	});
 
 	function handleTailChange() {

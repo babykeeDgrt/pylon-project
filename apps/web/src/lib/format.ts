@@ -5,7 +5,8 @@ import {
 	NOID_DECIMALS,
 	validateTtlHours,
 	type HealthResponse,
-	type NodeStatus
+	type NodeStatus,
+	type NodeStatusResponse
 } from '@noid-cloud/shared';
 
 export const ACTIVE_NODE_STORAGE_KEY = 'noid-cloud:active-node';
@@ -400,6 +401,21 @@ export function buildTypeScriptSnippet(rpcUrl: string, token: string): string {
 		`const rawJson = await res.text();`,
 		`console.log(res.status, rawJson);`
 	].join('\n');
+}
+
+/**
+ * Derives the Sync State card label from the latest `/status` payload and destroyed flag.
+ */
+export function getSyncStateLabel(
+	nodeStatus: NodeStatusResponse | null,
+	nodeGone: boolean
+): string {
+	if (nodeGone) return 'Destroyed';
+	if (nodeStatus?.status === 'error') return 'Error';
+	if (nodeStatus === null || nodeStatus.status === 'provisioning') return 'Provisioning';
+	if (nodeStatus.synced) return 'Synced';
+	if (nodeStatus.blockHeight === null && nodeStatus.peers === null) return 'Initializing';
+	return 'Syncing';
 }
 
 /**

@@ -35,6 +35,8 @@ describe('loadConfig', () => {
       parano1dNetwork: 'mainnet',
       maxConcurrentNodes: MAX_CONCURRENT_NODES,
       defaultNodeTtlHours: 24,
+      nodeMemoryLimit: '2g',
+      nodeCpuLimit: '1',
       adminApiKey: undefined,
       allowedOrigins: [...DEFAULT_ALLOWED_ORIGINS],
       publicBaseUrl: undefined,
@@ -60,6 +62,8 @@ describe('loadConfig', () => {
       PARANO1D_NETWORK: 'testnet',
       MAX_CONCURRENT_NODES: '12',
       DEFAULT_NODE_TTL_HOURS: '48',
+      NODE_MEMORY_LIMIT: '4g',
+      NODE_CPU_LIMIT: '2',
       ADMIN_API_KEY: '  secret-key  ',
       ALLOWED_ORIGINS: 'https://ide.example.com/,https://app.example.com//',
       PUBLIC_BASE_URL: 'https://cloud.example.com/',
@@ -83,6 +87,8 @@ describe('loadConfig', () => {
       parano1dNetwork: 'testnet',
       maxConcurrentNodes: 12,
       defaultNodeTtlHours: 48,
+      nodeMemoryLimit: '4g',
+      nodeCpuLimit: '2',
       adminApiKey: 'secret-key',
       allowedOrigins: ['https://ide.example.com', 'https://app.example.com'],
       publicBaseUrl: 'https://cloud.example.com',
@@ -118,5 +124,7 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ PARANO1D_MOCK: 'maybe' })).toThrow(/PARANO1D_MOCK/);
     expect(() => loadConfig({ TRUST_PROXY: 'maybe' })).toThrow(/TRUST_PROXY/);
     expect(() => loadConfig({ RPC_UPSTREAM_TIMEOUT_MS: '500' })).toThrow(/RPC_UPSTREAM_TIMEOUT_MS/);
+    expect(() => loadConfig({ NODE_MEMORY_LIMIT: '2gb' })).toThrow(/NODE_MEMORY_LIMIT/);
+    expect(() => loadConfig({ NODE_CPU_LIMIT: 'two' })).toThrow(/NODE_CPU_LIMIT/);
   });
 });

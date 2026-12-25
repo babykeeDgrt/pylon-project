@@ -1,3 +1,4 @@
+import type { NodeStatusResponse } from '@noid-cloud/shared';
 import { describe, expect, it } from 'vitest';
 import {
 	RPC_PLAYGROUND_PRESETS,
@@ -10,6 +11,7 @@ import {
 	formatMicronoidAsNoid,
 	formatMicronoidRaw,
 	getStatusDisplay,
+	getSyncStateLabel,
 	isMockMode,
 	parseActiveNodeSession,
 	resolveAbsoluteRpcUrl,
@@ -122,6 +124,52 @@ describe('getStatusDisplay', () => {
 
 		expect(getStatusDisplay('error', false).label).toBe('Error');
 		expect(getStatusDisplay('destroyed', false).label).toBe('Destroyed');
+	});
+});
+
+describe('getSyncStateLabel', () => {
+	const makeStatus = (overrides: Partial<NodeStatusResponse> = {}): NodeStatusResponse => ({
+		status: 'running',
+		blockHeight: null,
+		peers: null,
+		synced: false,
+		expiresAt: '2026-12-26T00:00:00.000Z',
+		...overrides
+	});
+
+	it('returns Destroyed when nodeGone is true regardless of nodeStatus', () => {
+		expect(getSyncStateLabel(null, true)).toBe('Destroyed');
+		expect(getSyncStateLabel(makeStatus({ status: 'error' }), true)).toBe('Destroyed');
+		expect(getSyncStateLabel(makeStatus({ synced: true, blockHeight: 42, peers: 3 }), true)).toBe(
+			'Destroyed'
+		);
+	});
+
+	it('returns Error when status is error', () => {
+		expect(getSyncStateLabel(makeStatus({ status: 'error' }), false)).toBe('Error');
+	});
+
+	it('returns Provisioning before first status poll and while provisioning', () => {
+		expect(getSyncStateLabel(null, false)).toBe('Provisioning');
+		expect(getSyncStateLabel(makeStatus({ status: 'provisioning' }), false)).toBe('Provisioning');
+	});
+
+	it('returns Synced when nodeStatus.synced is true', () => {
+		expect(getSyncStateLabel(makeStatus({ synced: true, blockHeight: 100, peers: 4 }), false)).toBe(
+			'Synced'
+		);
+	});
+
+	it('returns Initializing when running unsynced with null height and peers', () => {
+		expect(getSyncStateLabel(makeStatus({ blockHeight: null, peers: null }), false)).toBe(
+			'Initializing'
+		);
+	});
+
+	it('returns Syncing when running unsynced with height or peers present', () => {
+		expect(getSyncStateLabel(makeStatus({ blockHeight: 120, peers: 3 }), false)).toBe('Syncing');
+		expect(getSyncStateLabel(makeStatus({ blockHeight: 0, peers: null }), false)).toBe('Syncing');
+		expect(getSyncStateLabel(makeStatus({ blockHeight: null, peers: 2 }), false)).toBe('Syncing');
 	});
 });
 

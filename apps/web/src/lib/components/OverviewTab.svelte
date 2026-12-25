@@ -7,6 +7,7 @@
 		buildTypeScriptSnippet,
 		formatMetric,
 		formatTimestamp,
+		getSyncStateLabel,
 		type ActiveNodeSession
 	} from '$lib/format';
 	import CopyField from './CopyField.svelte';
@@ -42,19 +43,7 @@
 	let curlResetTimer: ReturnType<typeof setTimeout> | undefined;
 	let tsResetTimer: ReturnType<typeof setTimeout> | undefined;
 
-	let syncLabel = $derived(
-		nodeGone
-			? 'Destroyed'
-			: nodeStatus?.status === 'error'
-				? 'Error'
-				: nodeStatus?.status === 'provisioning'
-					? 'Provisioning'
-					: nodeStatus?.synced
-						? 'Synced'
-						: nodeStatus?.blockHeight === null && nodeStatus?.peers === null
-							? 'Initializing'
-							: 'Syncing'
-	);
+	let syncLabel = $derived(getSyncStateLabel(nodeStatus, nodeGone));
 
 	let syncToneClass = $derived(
 		syncLabel === 'Synced'

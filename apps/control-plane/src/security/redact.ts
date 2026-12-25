@@ -8,6 +8,7 @@ const KEY_VALUE_SECRET_RE =
   /((?:token|api[_-]?key|secret|password)["']?\s*[:=]\s*["']?)([^\s"'&,;]+)/gi;
 const BASE64URL_CANDIDATE_RE = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g;
 const LOWERCASE_HEX_RE = /^[0-9a-f]+$/;
+const LIBP2P_ED25519_PEER_ID_RE = /^12D3KooW[1-9A-HJ-NP-Za-km-z]{44}$/;
 
 const MIN_KNOWN_SECRET_LENGTH = 8;
 
@@ -23,7 +24,8 @@ export function stripAnsi(input: string): string {
 
 /**
  * Redacts known secret values, Bearer authorization headers, key/value credentials,
- * and standalone token-like base64url strings while preserving lowercase hex block hashes.
+ * and standalone token-like base64url strings while preserving lowercase hex block hashes
+ * and libp2p Ed25519 peer IDs.
  */
 export function redactSecrets(input: string, knownSecrets?: readonly string[]): string {
   let output = input;
@@ -43,7 +45,7 @@ export function redactSecrets(input: string, knownSecrets?: readonly string[]): 
   output = output.replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]');
   output = output.replace(KEY_VALUE_SECRET_RE, '$1[REDACTED]');
   output = output.replace(BASE64URL_CANDIDATE_RE, (candidate) => {
-    if (LOWERCASE_HEX_RE.test(candidate)) {
+    if (LOWERCASE_HEX_RE.test(candidate) || LIBP2P_ED25519_PEER_ID_RE.test(candidate)) {
       return candidate;
     }
     const hasLower = /[a-z]/.test(candidate);

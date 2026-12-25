@@ -379,7 +379,7 @@
 					{/if}
 				</button>
 				<p class="text-xs text-zinc-400">
-					1 CPU · 1 GB RAM · No host ports published · Bearer-auth RPC
+					1 CPU · 2 GiB RAM · No host ports published · Bearer-auth RPC
 				</p>
 			</div>
 		</form>

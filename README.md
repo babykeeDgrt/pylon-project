@@ -17,8 +17,8 @@
                                       ┌──────────────────┴──────────────────┐
                                       ▼                                     ▼
                                [SQLite DB]                    [Docker Engine (noid-cloud-net)]
-                          (nodes, SHA-256 token           ├── parano1d-<id> (1 CPU, 1 GiB, no host ports)
-                           hashes, internal IPs, TTLs)    └── parano1d-<id> (1 CPU, 1 GiB, no host ports)
+                          (nodes, SHA-256 token           ├── parano1d-<id> (1 CPU, 2 GiB, no host ports)
+                           hashes, internal IPs, TTLs)    └── parano1d-<id> (1 CPU, 2 GiB, no host ports)
 ```
 
 Tenant containers publish no host ports. Only Caddy binds `80/tcp`, `443/tcp`, and `443/udp`, while the control plane listens on internal port `8080`. Caddy shares the `proxy` network with the control plane and never joins `noid-cloud-net`.

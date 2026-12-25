@@ -166,7 +166,7 @@ describe('DockerClient', () => {
       'parano1d-node-1',
       '--network',
       'noid-cloud-net',
-      '--memory=1g',
+      '--memory=2g',
       '--cpus=1',
       '--restart=unless-stopped',
       '-v',
@@ -196,6 +196,49 @@ describe('DockerClient', () => {
     });
 
     expect(calls[0]?.args).not.toContain('PARANO1D_MOCK=1');
+  });
+
+  it('passes custom memoryLimit and cpuLimit to docker run and rejects invalid limits', async () => {
+    const { runner, calls } = createMockRunner(() => ({ stdout: 'cid-limits\n', stderr: '' }));
+    const docker = createDockerClient(runner);
+
+    await docker.runNodeContainer({
+      nodeId: 'node-limits',
+      volumeName: 'noid-node-node-limits',
+      networkName: 'noid-cloud-net',
+      image: 'noid-cloud/parano1d-node:local',
+      parano1dNetwork: 'mainnet',
+      memoryLimit: '4g',
+      cpuLimit: '2.5',
+    });
+
+    const args = calls[0]?.args ?? [];
+    expect(args).toContain('--memory=4g');
+    expect(args).toContain('--cpus=2.5');
+
+    await expect(
+      docker.runNodeContainer({
+        nodeId: 'node-bad-mem',
+        volumeName: 'noid-node-node-bad-mem',
+        networkName: 'noid-cloud-net',
+        image: 'noid-cloud/parano1d-node:local',
+        parano1dNetwork: 'mainnet',
+        memoryLimit: '2gb',
+      }),
+    ).rejects.toThrow(/Invalid Docker memory limit/);
+
+    await expect(
+      docker.runNodeContainer({
+        nodeId: 'node-bad-cpu',
+        volumeName: 'noid-node-node-bad-cpu',
+        networkName: 'noid-cloud-net',
+        image: 'noid-cloud/parano1d-node:local',
+        parano1dNetwork: 'mainnet',
+        cpuLimit: '1;rm -rf /',
+      }),
+    ).rejects.toThrow(/Invalid Docker CPU limit/);
+
+    expect(calls).toHaveLength(1);
   });
 
   it('rejects unsafe Docker names, flags, and images', async () => {
@@ -799,5 +842,29 @@ describe('NodeProvisionerService', () => {
 
     expect(() => service.rotateToken('missing')).toThrow(NodeNotFoundError);
     await expect(service.getLogs('missing', 10)).rejects.toThrow(NodeNotFoundError);
+  });
+
+  it('forwards configured nodeMemoryLimit and nodeCpuLimit to docker run', async () => {
+    const { runner, calls } = createMockRunner((args) => {
+      if (args[0] === 'run') return { stdout: 'cid-cfg\n', stderr: '' };
+      if (args[0] === 'inspect') return { stdout: makeInspectJson({ ip: '172.18.0.30' }), stderr: '' };
+      return { stdout: '', stderr: '' };
+    });
+
+    const service = createNodeProvisionerService({
+      config: {
+        ...baseConfig,
+        nodeMemoryLimit: '3g',
+        nodeCpuLimit: '1.5',
+      },
+      repo,
+      docker: createDockerClient(runner),
+      generateId: () => 'cfg-1',
+    });
+
+    await service.createNode(4);
+    const runCall = calls.find((c) => c.args[0] === 'run');
+    expect(runCall?.args).toContain('--memory=3g');
+    expect(runCall?.args).toContain('--cpus=1.5');
   });
 });

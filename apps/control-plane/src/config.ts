@@ -10,6 +10,11 @@ import {
   RPC_UPSTREAM_TIMEOUT_MS,
   validateTtlHours,
 } from '@noid-cloud/shared';
+import {
+  DEFAULT_NODE_CPU_LIMIT,
+  DEFAULT_NODE_MEMORY_LIMIT,
+  SAFE_RESOURCE_LIMIT_RE,
+} from './provisioner/docker.js';
 
 export interface AppConfig {
   port: number;
@@ -20,6 +25,8 @@ export interface AppConfig {
   parano1dMockImage: string;
   parano1dMock: boolean;
   parano1dNetwork: string;
+  nodeMemoryLimit: string;
+  nodeCpuLimit: string;
   maxConcurrentNodes: number;
   defaultNodeTtlHours: number;
   adminApiKey: string | undefined;
@@ -97,6 +104,17 @@ function parseStringWithDefault(raw: string | undefined, defaultValue: string): 
   return parseOptionalString(raw) ?? defaultValue;
 }
 
+function parseResourceLimit(name: string, raw: string | undefined, defaultValue: string): string {
+  const value = parseOptionalString(raw);
+  if (value === undefined) {
+    return defaultValue;
+  }
+  if (!SAFE_RESOURCE_LIMIT_RE.test(value)) {
+    throw new Error(`Invalid resource limit for ${name}: "${raw}"`);
+  }
+  return value;
+}
+
 /**
  * Parses a comma-separated list of allowed CORS origins, trimming whitespace and stripping
  * trailing slashes. Supports `*` as a wildcard origin. Falls back to `DEFAULT_ALLOWED_ORIGINS`.
@@ -144,6 +162,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ),
     parano1dMock: parseBoolean('PARANO1D_MOCK', env.PARANO1D_MOCK, false),
     parano1dNetwork: parseStringWithDefault(env.PARANO1D_NETWORK, 'mainnet'),
+    nodeMemoryLimit: parseResourceLimit(
+      'NODE_MEMORY_LIMIT',
+      env.NODE_MEMORY_LIMIT,
+      DEFAULT_NODE_MEMORY_LIMIT,
+    ),
+    nodeCpuLimit: parseResourceLimit(
+      'NODE_CPU_LIMIT',
+      env.NODE_CPU_LIMIT,
+      DEFAULT_NODE_CPU_LIMIT,
+    ),
     maxConcurrentNodes: parseIntInRange(
       'MAX_CONCURRENT_NODES',
       env.MAX_CONCURRENT_NODES,
