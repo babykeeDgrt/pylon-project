@@ -8,10 +8,13 @@ import { loadConfig } from './config.js';
 import {
   LocalAuthStore,
   createSqliteNodesRepository,
+  createSqliteSharedApiKeysRepository,
   type NodesStore,
+  type SharedApiKeysStore,
 } from './db/index.js';
 import { createLocalTokenVerifier, createUserAuthMiddleware } from './middleware/index.js';
 import { createCipher, hashToken, type HardwareCheckResult } from './security/index.js';
+import type { SharedPoolRouter } from './shared-pool/index.js';
 
 const TEST_MASTER_KEY_HEX = '11'.repeat(32);
 
@@ -125,9 +128,13 @@ describe('control-plane app & /health', () => {
 
 describe('createFullApp integration', () => {
   const repos: NodesStore[] = [];
+  const sharedRepos: SharedApiKeysStore[] = [];
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    for (const sharedRepo of sharedRepos.splice(0)) {
+      sharedRepo.close();
+    }
     for (const repo of repos.splice(0)) {
       repo.close();
     }
@@ -136,7 +143,9 @@ describe('createFullApp integration', () => {
     }
   });
 
-  function setupFull(options: { hardwareCheck?: HardwareCheckResult | null } = {}) {
+  function setupFull(
+    options: { hardwareCheck?: HardwareCheckResult | null; includeSharedPool?: boolean } = {},
+  ) {
     const staticDir = mkdtempSync(join(tmpdir(), 'noid-full-app-'));
     tempDirs.push(staticDir);
     mkdirSync(join(staticDir, '_app', 'immutable'), { recursive: true });
@@ -149,7 +158,6 @@ describe('createFullApp integration', () => {
       ADMIN_API_KEY: 'admin-int-key',
       ALLOWED_ORIGINS: 'https://clause.example.com',
       MAX_CONCURRENT_NODES: '5',
-      PARANO1D_MOCK: '1',
       STATIC_DIR: staticDir,
     });
 
@@ -165,10 +173,11 @@ describe('createFullApp integration', () => {
       createNode: vi.fn(async (userId: string) => {
         const paidUntil = new Date(Date.now() + 30 * 86_400_000).toISOString();
         const createdAt = new Date().toISOString();
+        const nodeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
         await repo.create({
-          id: 'node-int-1',
+          id: nodeId,
           userId,
-          volumeName: 'noid-vol-node-int-1',
+          volumeName: `noid-vol-${nodeId}`,
           containerId: 'cid-int-1',
           internalHost: '172.18.0.5',
           rpcPort: 9602,
@@ -179,8 +188,8 @@ describe('createFullApp integration', () => {
           suspendedAt: null,
         });
         return {
-          nodeId: 'node-int-1',
-          rpcUrl: 'http://127.0.0.1:8080/rpc/node-int-1',
+          nodeId,
+          rpcUrl: `http://127.0.0.1:8080/rpc/${nodeId}`,
           token: rpcToken,
           status: 'active' as const,
           plan: 'dedicated' as const,
@@ -215,11 +224,36 @@ describe('createFullApp integration', () => {
     };
 
     const fetchImpl = vi.fn<typeof fetch>(async () => {
-      return new Response('{"jsonrpc":"2.0","id":1,"result":{"tip_height":18446744073709551615}}', {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return new Response(
+        `{"jsonrpc":"2.0","id":1,"result":{"height":18446744073709551615,"best_hash":"${'a'.repeat(64)}","difficulty_target":"${'0'.repeat(64)}","active_slot_count":1024,"log_slots":10,"circulating_supply_micronoid":"250000000"}}`,
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
     });
+
+    const sharedKeysRepo = options.includeSharedPool
+      ? createSqliteSharedApiKeysRepository(db)
+      : undefined;
+    if (sharedKeysRepo) {
+      sharedRepos.push(sharedKeysRepo);
+    }
+    const sharedPool: SharedPoolRouter | undefined = options.includeSharedPool
+      ? {
+          getStatus: () => ({
+            status: 'healthy',
+            healthyNodes: 1,
+            totalNodes: 1,
+            highestTip: 420,
+            lastPolledAt: '2026-12-26T12:00:00.000Z',
+          }),
+          getRoutableNodes: (excludeIds) => {
+            const node = { id: 'shared-pool-1', url: 'http://172.18.0.20:9602/' };
+            return excludeIds?.has(node.id) ? [] : [node];
+          },
+        }
+      : undefined;
 
     const app = createFullApp({
       config,
@@ -227,16 +261,18 @@ describe('createFullApp integration', () => {
       provisioner,
       userAuth,
       localAuth,
+      sharedKeysRepo,
+      sharedPool,
       hardwareCheck: options.hardwareCheck ?? {
-        status: 'skipped_mock',
+        status: 'pass',
         supported: true,
-        message: 'Hardware check skipped because PARANO1D_MOCK=1',
+        message: 'Hardware check passed (NODE READY)',
         checkedAt: '2026-12-25T08:00:00.000Z',
       },
       fetchImpl,
     });
 
-    return { app, repo, provisioner, fetchImpl, rpcToken };
+    return { app, repo, sharedKeysRepo, provisioner, fetchImpl, rpcToken };
   }
 
   it('wires /health, /api/config, /api/auth/*, /api/account, /api/nodes, /api/admin/*, /rpc/:nodeId, and static serving', async () => {
@@ -338,5 +374,126 @@ describe('createFullApp integration', () => {
     });
     expect(createRes.status).toBe(503);
     expect(provisioner.createNode).not.toHaveBeenCalled();
+  });
+
+  it('wires /api/shared-pool/status, /api/shared-keys CRUD, and /v1/rpc end-to-end', async () => {
+    const { app, fetchImpl } = setupFull({ includeSharedPool: true });
+
+    const regRes = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://clause.example.com' },
+      body: JSON.stringify({ email: 'shared@example.com', password: 'Password123!' }),
+    });
+    expect(regRes.status).toBe(201);
+    const { accessToken } = (await regRes.json()) as { accessToken: string };
+    const userHeaders = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Origin: 'https://clause.example.com',
+    };
+
+    const statusRes = await app.request('/api/shared-pool/status', { headers: userHeaders });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.headers.get('cache-control')).toBe('no-store');
+    expect(await statusRes.json()).toEqual({
+      status: 'healthy',
+      healthyNodes: 1,
+      totalNodes: 1,
+      highestTip: 420,
+      lastPolledAt: '2026-12-26T12:00:00.000Z',
+    });
+
+    const createKeyRes = await app.request('/api/shared-keys', {
+      method: 'POST',
+      headers: userHeaders,
+      body: JSON.stringify({ label: 'Integration App' }),
+    });
+    expect(createKeyRes.status).toBe(201);
+    const createdKey = (await createKeyRes.json()) as {
+      key: { id: string; label: string; keyPrefix: string; revokedAt: string | null };
+      secret: string;
+    };
+    expect(createdKey.secret.startsWith('pyl_sk_')).toBe(true);
+    expect(createdKey.key.label).toBe('Integration App');
+    expect(createdKey.key).not.toHaveProperty('keyHash');
+
+    const listRes = await app.request('/api/shared-keys', { headers: userHeaders });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { keys: Array<Record<string, unknown>> };
+    expect(listBody.keys).toHaveLength(1);
+    expect(listBody.keys[0]).not.toHaveProperty('keyHash');
+    expect(listBody.keys[0]).not.toHaveProperty('secret');
+
+    const rpcRes = await app.request('/v1/rpc', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://clause.example.com',
+        Authorization: `Bearer ${createdKey.secret}`,
+      },
+      body: '{"jsonrpc":"2.0","id":1,"method":"paranoid_getChainInfo","params":[]}',
+    });
+    expect(rpcRes.status).toBe(200);
+    expect(await rpcRes.text()).toContain('18446744073709551615');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const blockedRes = await app.request('/v1/rpc', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${createdKey.secret}`,
+      },
+      body: '{"jsonrpc":"2.0","id":2,"method":"paranoid_walletStatus","params":[]}',
+    });
+    expect(blockedRes.status).toBe(403);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const revokeRes = await app.request(`/api/shared-keys/${createdKey.key.id}`, {
+      method: 'DELETE',
+      headers: userHeaders,
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevokeRes = await app.request('/v1/rpc', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${createdKey.secret}`,
+      },
+      body: '{"jsonrpc":"2.0","id":3,"method":"paranoid_getChainInfo","params":[]}',
+    });
+    expect(afterRevokeRes.status).toBe(401);
+
+    const api404 = await app.request('/api/unknown');
+    expect(api404.status).toBe(404);
+    expect(api404.headers.get('content-type')).toContain('application/json');
+  });
+
+  it('sets security headers globally and HSTS only on HTTPS requests', async () => {
+    const { app } = setupFull({
+      hardwareCheck: {
+        status: 'fail',
+        supported: false,
+        message: 'Command failed: /usr/bin/docker run secret',
+        checkedAt: '2026-12-25T08:00:00.000Z',
+      },
+    });
+
+    const httpRes = await app.request('/health');
+    expect(httpRes.status).toBe(503);
+    expect(httpRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(httpRes.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(httpRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(httpRes.headers.get('Strict-Transport-Security')).toBeNull();
+    const healthJson = (await httpRes.json()) as { hardwareCheckMessage?: string };
+    expect(healthJson.hardwareCheckMessage).toBe('Hardware check failed');
+
+    const httpsRes = await app.request('/api/config', {
+      headers: { 'X-Forwarded-Proto': 'https' },
+    });
+    expect(httpsRes.status).toBe(200);
+    expect(httpsRes.headers.get('Strict-Transport-Security')).toBe(
+      'max-age=31536000; includeSubDomains',
+    );
   });
 });

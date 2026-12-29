@@ -18,6 +18,7 @@ const { createAccountRoute } = await import('../routes/account.js');
 const { createAuthRoute } = await import('../routes/auth.js');
 const { createConfigRoute } = await import('../routes/config.js');
 const {
+  AuthServiceUnavailableError,
   createAdminAuthMiddleware,
   createLocalTokenVerifier,
   createSupabaseTokenVerifier,
@@ -39,6 +40,9 @@ describe('auth middleware', () => {
       if (token === 'throw-token') {
         throw new Error('network boom');
       }
+      if (token === 'unavailable-token') {
+        throw new AuthServiceUnavailableError('auth service down');
+      }
       return null;
     });
     app.use('/protected', createUserAuthMiddleware(verifier));
@@ -54,6 +58,10 @@ describe('auth middleware', () => {
     expect(
       (await app.request('/protected', { headers: { Authorization: 'Bearer throw-token' } })).status,
     ).toBe(401);
+    expect(
+      (await app.request('/protected', { headers: { Authorization: 'Bearer unavailable-token' } }))
+        .status,
+    ).toBe(503);
 
     const okRes = await app.request('/protected', {
       headers: { Authorization: 'Bearer good-token' },
@@ -86,11 +94,56 @@ describe('auth middleware', () => {
     expect(await verify('sb-jwt')).toEqual({ id: 'sb-user-1', email: 'sb@example.com' });
     expect(mockGetUser).toHaveBeenCalledWith('sb-jwt');
 
-    mockGetUser.mockResolvedValueOnce({ data: { user: null }, error: { message: 'expired' } });
+    mockGetUser.mockResolvedValueOnce({ data: { user: null }, error: { message: 'expired', status: 401 } });
     expect(await verify('expired-jwt')).toBeNull();
 
+    // Transient errors must throw AuthServiceUnavailableError (mapped to 503, never 401).
+    mockGetUser.mockResolvedValueOnce({
+      data: { user: null },
+      error: { name: 'AuthRetryableFetchError', message: 'gateway timeout', status: 504 },
+    });
+    await expect(verify('retryable-jwt')).rejects.toBeInstanceOf(AuthServiceUnavailableError);
+
+    mockGetUser.mockResolvedValueOnce({
+      data: { user: null },
+      error: { message: 'rate limited', status: 429 },
+    });
+    await expect(verify('ratelimited-jwt')).rejects.toBeInstanceOf(AuthServiceUnavailableError);
+
     mockGetUser.mockRejectedValueOnce(new Error('timeout'));
-    expect(await verify('boom-jwt')).toBeNull();
+    await expect(verify('boom-jwt')).rejects.toBeInstanceOf(AuthServiceUnavailableError);
+  });
+
+  it('caches positively verified Supabase tokens briefly and expires cleanly', async () => {
+    let nowMs = 1_000_000;
+    const expSec = Math.floor((nowMs + 10_000) / 1_000);
+    const payload = Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url');
+    const token = `hdr.${payload}.sig`;
+
+    mockGetUser.mockResolvedValue({
+      data: { user: { id: 'sb-cached', email: 'cached@example.com' } },
+      error: null,
+    });
+
+    const verify = createSupabaseTokenVerifier({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseAnonKey: 'anon-key',
+      cacheTtlMs: 30_000,
+      now: () => nowMs,
+    });
+
+    expect(await verify(token)).toEqual({ id: 'sb-cached', email: 'cached@example.com' });
+    expect(mockGetUser).toHaveBeenCalledTimes(1);
+
+    // Within exp (10s < 30s cacheTtlMs): served from cache.
+    nowMs += 9_000;
+    expect(await verify(token)).toEqual({ id: 'sb-cached', email: 'cached@example.com' });
+    expect(mockGetUser).toHaveBeenCalledTimes(1);
+
+    // Past exp (10s): re-verifies with Supabase.
+    nowMs += 1_000;
+    expect(await verify(token)).toEqual({ id: 'sb-cached', email: 'cached@example.com' });
+    expect(mockGetUser).toHaveBeenCalledTimes(2);
   });
 
   it('verifies local-test session tokens via LocalAuthStore', async () => {
@@ -156,7 +209,6 @@ describe('auth, account, and config routes', () => {
           suspendedGraceDays: 7,
           nodeMemoryLimit: '2g',
           nodeCpuLimit: '1',
-          parano1dMock: true,
           allowedOrigins: ['http://127.0.0.1:5173'],
         },
       }),
@@ -179,7 +231,6 @@ describe('auth, account, and config routes', () => {
         memoryLimit: '2g',
         cpuLimit: '1',
       },
-      mockMode: true,
     });
   });
 
@@ -235,6 +286,13 @@ describe('auth, account, and config routes', () => {
         body: JSON.stringify({ email: 'alice@example.com', password: 'Password1!' }),
       });
       expect(regRes.status).toBe(201);
+
+      const hugeAuthRes = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'a@b.com', password: 'x'.repeat(70_000) }),
+      });
+      expect(hugeAuthRes.status).toBe(413);
       const regBody = (await regRes.json()) as {
         accessToken: string;
         user: { id: string; email: string };
@@ -272,6 +330,7 @@ describe('auth, account, and config routes', () => {
           rpcUrl: 'https://cloud.example.com/rpc/node-abc',
           status: 'active',
           plan: 'dedicated',
+          allowedOrigins: [],
           paidUntil: '2027-01-25T00:00:00.000Z',
           suspendedAt: null,
           createdAt: expect.any(String),

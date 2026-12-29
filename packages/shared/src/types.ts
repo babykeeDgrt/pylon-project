@@ -30,6 +30,7 @@ export interface NodeRecord {
   internalHost: string | null;
   rpcPort: number;
   tokenHash: string;
+  allowedOrigins: string[];
   status: NodeStatus;
   plan: NodePlan;
   paidUntil: string;
@@ -43,6 +44,7 @@ export interface NodeRecord {
 export interface PublicNodeSummary {
   nodeId: string;
   rpcUrl: string;
+  allowedOrigins: string[];
   status: NodeStatus;
   plan: NodePlan;
   paidUntil: string;
@@ -124,7 +126,6 @@ export interface PublicConfigResponse {
   supabaseAnonKey: string | null;
   suspendedGraceDays: number;
   planSpec: PlanSpec;
-  mockMode: boolean;
 }
 
 export interface AdminLifecycleResponse {
@@ -151,7 +152,58 @@ export interface NodeLogsResponse {
 
 export type HealthCheckStatus = 'ok' | 'degraded';
 export type DatabaseHealthStatus = 'ok' | 'error';
-export type HardwareCheckStatus = 'pass' | 'fail' | 'skipped' | 'unknown';
+export type HardwareCheckStatus = 'pass' | 'fail' | 'unknown';
+
+export const SHARED_POOL_HEALTH_STATUSES = [
+  'healthy',
+  'syncing',
+  'degraded',
+  'unavailable',
+] as const;
+
+export type SharedPoolHealthStatus = (typeof SHARED_POOL_HEALTH_STATUSES)[number];
+
+export interface SharedPoolStatusResponse {
+  status: SharedPoolHealthStatus;
+  healthyNodes: number;
+  totalNodes: number;
+  highestTip: number | null;
+  lastPolledAt: string | null;
+}
+
+export interface SharedApiKeySummary {
+  id: string;
+  label: string;
+  keyPrefix: string;
+  allowedOrigins: string[];
+  rateLimitRpm: number;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface SharedApiKeyRecord extends SharedApiKeySummary {
+  userId: string;
+  keyHash: string;
+}
+
+export interface CreateSharedApiKeyRequest {
+  label: string;
+}
+
+export interface CreateSharedApiKeyResponse {
+  key: SharedApiKeySummary;
+  secret: string;
+}
+
+export interface ListSharedApiKeysResponse {
+  keys: SharedApiKeySummary[];
+}
+
+export interface RevokeSharedApiKeyResponse {
+  id: string;
+  revokedAt: string;
+}
 
 export interface HealthResponse {
   status: HealthCheckStatus;

@@ -20,15 +20,23 @@
 	}
 
 	# Disable response buffering for streaming .tar.gz node backups.
+	# Keep upstream keepalive (60s) strictly below Node's keepAliveTimeout (65s) to prevent 502 races.
 	handle /api/nodes/*/backup {
 		reverse_proxy control-plane:8080 {
 			flush_interval -1
+			transport http {
+				keepalive 60s
+			}
 		}
 	}
 
-	# Forward /health, /api/*, /rpc/*, and static web assets to the Hono control plane.
+	# Forward /health, /api/*, /rpc/*, /v1/rpc, and static web assets to the Hono control plane.
 	# Caddy preserves Host and sets X-Forwarded-For / X-Forwarded-Proto by default.
 	handle {
-		reverse_proxy control-plane:8080
+		reverse_proxy control-plane:8080 {
+			transport http {
+				keepalive 60s
+			}
+		}
 	}
 }

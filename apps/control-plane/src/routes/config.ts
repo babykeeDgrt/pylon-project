@@ -11,7 +11,6 @@ export type PublicConfigRouteConfig = Pick<
   | 'suspendedGraceDays'
   | 'nodeMemoryLimit'
   | 'nodeCpuLimit'
-  | 'parano1dMock'
   | 'allowedOrigins'
 >;
 
@@ -45,7 +44,6 @@ export function createConfigRoute(deps: ConfigRouteDeps): Hono {
         memoryLimit: deps.config.nodeMemoryLimit,
         cpuLimit: deps.config.nodeCpuLimit,
       },
-      mockMode: deps.config.parano1dMock,
     };
     return c.json(payload, 200);
   });

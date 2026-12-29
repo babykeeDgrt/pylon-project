@@ -23,7 +23,7 @@ export const E2E_PAID_PERIOD_DAYS = 30;
 /** Deterministic test-only credentials for local-test E2E runs. */
 export const E2E_ENCRYPTION_MASTER_KEY = Buffer.alloc(32, 7).toString('base64');
 export const E2E_ADMIN_API_KEY = 'e2e-test-admin-key-01-naas';
-export const E2E_MOCK_IMAGE = process.env.PARANO1D_MOCK_IMAGE ?? 'noid-cloud/parano1d-node:mock';
+export const E2E_REAL_NODE_IMAGE = process.env.E2E_REAL_NODE_IMAGE?.trim() || undefined;
 
 export const E2E_STATE_FILE = path.join(
   process.env.TMPDIR ?? '/tmp',
@@ -36,6 +36,7 @@ export interface E2EState {
   dbPath: string;
   dockerNetwork: string;
   baseUrl: string;
+  stubUrl: string;
   createdNodeIds: string[];
 }
 

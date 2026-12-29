@@ -10,6 +10,14 @@ import {
 } from '../db/index.js';
 import { encodeUstarHeader } from './tar.js';
 import {
+  BACKUP_PREFLIGHT_TIMEOUT_MS,
+  CLI_STATUS_TIMEOUT_MS,
+  DOCKER_LIFECYCLE_TIMEOUT_MS,
+  DOCKER_STOP_GRACE_SECONDS,
+  isDockerContainerNotFoundError,
+  isDockerVolumeNotFoundError,
+} from './docker.js';
+import {
   BACKUP_FULL_EXCLUDES,
   BACKUP_STATE_PATHS,
   NodeCapacityError,
@@ -37,6 +45,7 @@ interface RecordedCall {
   kind: 'exec' | 'execBuffer' | 'spawn';
   args: readonly string[];
   stdin?: Buffer;
+  timeoutMs?: number;
 }
 
 function makeMockSpawn(payload: string | Buffer = 'mock-tar-gz'): DockerSpawnResult {
@@ -127,8 +136,12 @@ function createMockRunner(
 ): { runner: DockerRunner; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const runner: DockerRunner = {
-    async exec(args) {
-      calls.push({ kind: 'exec', args: [...args] });
+    async exec(args, options) {
+      calls.push({
+        kind: 'exec',
+        args: [...args],
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      });
       if (execImpl) {
         return execImpl(args);
       }
@@ -139,6 +152,7 @@ function createMockRunner(
         kind: 'execBuffer',
         args: [...args],
         ...(options?.stdin ? { stdin: Buffer.from(options.stdin) } : {}),
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       });
       if (execBufferImpl) {
         return execBufferImpl(args, options);
@@ -304,20 +318,75 @@ describe('DockerClient', () => {
       nodeId: 'node-1',
       volumeName: 'noid-node-node-1',
       networkName: 'noid-cloud-net',
-      image: 'noid-cloud/parano1d-node:mock',
+      image: 'noid-cloud/parano1d-node:local',
       parano1dNetwork: 'mainnet',
-      mock: true,
     });
 
     expect(id).toBe('container123');
     const args = calls[0]?.args ?? [];
     expect(args).toContain('--memory=2g');
     expect(args).toContain('--cpus=1');
-    expect(args).toContain('PARANO1D_MOCK=1');
+    expect(args).not.toContain('PARANO1D_MOCK=1');
     expect(args).not.toContain('-p');
     expect(args).not.toContain('--publish');
     expect(args).not.toContain('-P');
     expect(args).not.toContain('--publish-all');
+    expect(calls[0]?.timeoutMs).toBe(60_000);
+  });
+
+  it('uses approved lifecycle, stop grace, backup preflight, and tight CLI status timeouts', async () => {
+    const { runner, calls } = createMockRunner(
+      () => ({ stdout: 'wallet.receipts\n', stderr: '' }),
+      () => makeMockSpawn('ok'),
+      () => ({ stdout: Buffer.from('bytes'), stderr: Buffer.alloc(0) }),
+    );
+    const docker = createDockerClient(runner);
+
+    expect(DOCKER_LIFECYCLE_TIMEOUT_MS).toBe(60_000);
+    expect(DOCKER_STOP_GRACE_SECONDS).toBe(30);
+    expect(BACKUP_PREFLIGHT_TIMEOUT_MS).toBe(15_000);
+    expect(CLI_STATUS_TIMEOUT_MS).toBe(5_000);
+
+    await docker.stopContainer('cid-1');
+    expect(calls.at(-1)).toEqual({
+      kind: 'exec',
+      args: ['stop', '-t', '30', 'cid-1'],
+      timeoutMs: 60_000,
+    });
+
+    await docker.startContainer('cid-1');
+    expect(calls.at(-1)).toEqual({
+      kind: 'exec',
+      args: ['start', 'cid-1'],
+      timeoutMs: 60_000,
+    });
+
+    await docker.readVolumeFile('noid-node-1', 'img:local', 'wallet.key');
+    expect(calls.at(-1)?.timeoutMs).toBe(60_000);
+
+    await docker.writeVolumeFile('noid-node-1', 'img:local', 'wallet.key.enc', Buffer.from('enc'));
+    expect(calls.at(-1)?.timeoutMs).toBe(60_000);
+
+    await docker.secureRemoveVolumeFile('noid-node-1', 'img:local', 'wallet.key');
+    expect(calls.at(-1)?.timeoutMs).toBe(60_000);
+
+    await docker.volumeHasBackupState('noid-node-1', 'img:local');
+    expect(calls.at(-1)?.timeoutMs).toBe(60_000);
+
+    await docker.listExistingBackupStatePaths('cid-1');
+    expect(calls.at(-1)?.timeoutMs).toBe(15_000);
+
+    const beforeStatus = calls.length;
+    await docker.execCliStatus('cid-1');
+    const statusCalls = calls.slice(beforeStatus);
+    expect(statusCalls).toHaveLength(2);
+    expect(statusCalls.every((c) => c.timeoutMs === 5_000)).toBe(true);
+
+    const beforeWallet = calls.length;
+    await docker.execCliWallet('cid-1');
+    const walletCalls = calls.slice(beforeWallet);
+    expect(walletCalls).toHaveLength(2);
+    expect(walletCalls.every((c) => c.timeoutMs === 5_000)).toBe(true);
   });
 
   it('validates bare volume file names and rejects traversal/slashes', () => {
@@ -374,12 +443,103 @@ describe('DockerClient', () => {
     }
   });
 
+  it('streams active full backup uncompressed from container with allowed exit code 1', () => {
+    const spawnCalls: Array<{ args: readonly string[]; options?: unknown }> = [];
+    const runner: DockerRunner = {
+      exec: vi.fn(async () => ({ stdout: '', stderr: '' })),
+      spawn: vi.fn((args, options) => {
+        spawnCalls.push({ args, options });
+        return makeMockSpawn('raw-tar-bytes');
+      }),
+    };
+    const docker = createDockerClient(runner);
+    docker.streamBackupTar('parano1d-node-1', true, true);
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.args).toContain('-cf');
+    expect(spawnCalls[0]?.args).toContain('--exclude=mdbx.dat');
+    expect(spawnCalls[0]?.args).toContain('--exclude=./mdbx.dat');
+    for (const excl of BACKUP_FULL_EXCLUDES) {
+      expect(spawnCalls[0]?.args).toContain(`--exclude=${excl}`);
+    }
+    expect(spawnCalls[0]?.options).toEqual({ allowedExitCodes: [0, 1] });
+  });
+
   it('ignores not-found errors on stopContainer', async () => {
     const { runner } = createMockRunner(() => {
       throw new Error('Error response from daemon: No such container: cid-gone');
     });
     const docker = createDockerClient(runner);
     await expect(docker.stopContainer('cid-gone')).resolves.toBeUndefined();
+  });
+
+  it('propagates non-container-missing errors on stopContainer', async () => {
+    const errors = [
+      new Error('docker: command not found'),
+      new Error('sh: 1: docker: not found'),
+      Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }),
+      new Error('Error response from daemon: network pylon-nonexistent-net-99999 not found'),
+      new Error('Error response from daemon: get pylon-nonexistent-vol-99999: no such volume'),
+      new Error('Error response from daemon: No such image: pylon-nonexistent-image-99999:latest'),
+      new Error('No such file or directory'),
+    ];
+    for (const err of errors) {
+      const { runner } = createMockRunner(() => {
+        throw err;
+      });
+      const docker = createDockerClient(runner);
+      await expect(docker.stopContainer('cid-fail')).rejects.toBe(err);
+    }
+  });
+
+  it('ignores container-missing errors on removeContainer and propagates all others', async () => {
+    const missing = createMockRunner(() => {
+      throw new Error('Error response from daemon: No such container: cid-gone');
+    });
+    await expect(createDockerClient(missing.runner).removeContainer('cid-gone')).resolves.toBeUndefined();
+
+    const errors = [
+      new Error('docker: command not found'),
+      new Error('sh: 1: docker: not found'),
+      Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }),
+      new Error('Error response from daemon: network pylon-nonexistent-net-99999 not found'),
+      new Error('Error response from daemon: get pylon-nonexistent-vol-99999: no such volume'),
+      new Error('Error response from daemon: No such image: pylon-nonexistent-image-99999:latest'),
+      new Error('No such file or directory'),
+    ];
+    for (const err of errors) {
+      const { runner } = createMockRunner(() => {
+        throw err;
+      });
+      const docker = createDockerClient(runner);
+      await expect(docker.removeContainer('cid-fail')).rejects.toBe(err);
+    }
+  });
+
+  it('ignores volume-missing errors on removeVolume and propagates all others', async () => {
+    const missing = createMockRunner(() => {
+      throw new Error('Error response from daemon: get pylon-nonexistent-vol-99999: no such volume');
+    });
+    await expect(
+      createDockerClient(missing.runner).removeVolume('pylon-nonexistent-vol-99999'),
+    ).resolves.toBeUndefined();
+
+    const errors = [
+      new Error('Error response from daemon: No such container: cid-gone'),
+      new Error('error: no such object: pylon-nonexistent-check-99999'),
+      new Error('docker: command not found'),
+      new Error('sh: 1: docker: not found'),
+      Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }),
+      new Error('Error response from daemon: network pylon-nonexistent-net-99999 not found'),
+      new Error('Error response from daemon: No such image: pylon-nonexistent-image-99999:latest'),
+      new Error('No such file or directory'),
+    ];
+    for (const err of errors) {
+      const { runner } = createMockRunner(() => {
+        throw err;
+      });
+      const docker = createDockerClient(runner);
+      await expect(docker.removeVolume('vol-fail')).rejects.toBe(err);
+    }
   });
 
   it('rejects unsafe Docker names, flags, and images', async () => {
@@ -432,6 +592,7 @@ describe('pollNodeStatus', () => {
     tokenHash: 'a'.repeat(64),
     status: 'active' as const,
     plan: 'dedicated' as const,
+    allowedOrigins: [] as string[],
     paidUntil: '2026-02-01T00:00:00.000Z',
     suspendedAt: null,
     encryptedMeta: null,
@@ -472,17 +633,57 @@ describe('pollNodeStatus', () => {
     const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
       const body = JSON.parse(String(init?.body)) as { method: string };
       if (body.method === 'paranoid_getChainInfo') {
-        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { height: 777 } }));
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              height: 777,
+              best_hash: 'a'.repeat(64),
+              difficulty_target: '0'.repeat(64),
+              active_slot_count: 128,
+              log_slots: 7,
+              circulating_supply_micronoid: '250000000',
+            },
+          }),
+        );
       }
       if (body.method === 'paranoid_getPeerCount') {
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 4 }));
       }
       if (body.method === 'paranoid_getNodeStatus') {
-        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { synced: true } }));
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              testnet: false,
+              synced: true,
+              sync_stage: 'tip',
+              mining: false,
+              mining_ready: false,
+              mining_confirmed_peers: 4,
+              mining_required_peers: 2,
+              isolated_mining: false,
+              backend: 'native',
+              available_threads: 4,
+              worker_threads: 2,
+              p2p_healthy: true,
+              p2p_heartbeat_age_ms: 120,
+              p2p_connected_peers: 4,
+              p2p_dispatchable_peers: 4,
+              p2p_relay_reservations: 0,
+              p2p_control_queue: 0,
+              p2p_header_queue: 0,
+              p2p_data_queue: 0,
+              p2p_pending_requests: 0,
+            },
+          }),
+        );
       }
       if (body.method === 'paranoid_walletStatus') {
         return new Response(
-          '{"jsonrpc":"2.0","id":1,"result":{"address":"o1abc","balance_micronoid":18446744073709551615}}',
+          '{"jsonrpc":"2.0","id":1,"result":{"exists":true,"address":"o1abc","active_index":0,"balance_micronoid":18446744073709551615,"balance_noid":18446744073709.55,"utxo_count":3,"address_count":1}}',
         );
       }
       return new Response('', { status: 404 });
@@ -631,8 +832,6 @@ describe('NodeProvisionerService (lifecycle & AES-256-GCM key sealing)', () => {
   const baseConfig = {
     dockerNetwork: 'noid-cloud-net',
     parano1dImage: 'noid-cloud/parano1d-node:local',
-    parano1dMockImage: 'noid-cloud/parano1d-node:mock',
-    parano1dMock: true,
     parano1dNetwork: 'mainnet',
     maxConcurrentNodes: 2,
     paidPeriodDays: 30,
@@ -832,6 +1031,84 @@ describe('NodeProvisionerService (lifecycle & AES-256-GCM key sealing)', () => {
     expect(calls.some((c) => c.args[0] === 'volume' && c.args[1] === 'rm')).toBe(true);
   });
 
+  it('rejects extendAndReactivateNode when restarted container is not running or has no internal IP', async () => {
+    await repo.create({
+      id: 'react-not-running',
+      userId: 'u-r1',
+      containerId: 'cid-r1',
+      volumeName: 'noid-node-r1',
+      tokenHash: 'a'.repeat(64),
+      status: 'suspended',
+      paidUntil: '2026-01-01T00:00:00.000Z',
+      suspendedAt: '2026-01-01T00:00:00.000Z',
+    });
+    await repo.create({
+      id: 'react-no-ip',
+      userId: 'u-r2',
+      containerId: 'cid-r2',
+      volumeName: 'noid-node-r2',
+      tokenHash: 'b'.repeat(64),
+      status: 'suspended',
+      paidUntil: '2026-01-01T00:00:00.000Z',
+      suspendedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const missingErr = () =>
+      Object.assign(new Error('docker run exited with code 44'), { exitCode: 44 });
+
+    const notRunningRunner = createMockRunner(
+      (args) => {
+        if (args[0] === 'inspect') {
+          return {
+            stdout: makeInspectJson({ running: false, status: 'exited', ip: '172.18.0.9' }),
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      undefined,
+      () => {
+        throw missingErr();
+      },
+    );
+    const service1 = createNodeProvisionerService({
+      config: baseConfig,
+      repo,
+      docker: createDockerClient(notRunningRunner.runner),
+      cipher,
+    });
+    await expect(
+      service1.extendAndReactivateNode('react-not-running', 86_400_000),
+    ).rejects.toThrow(/not running/);
+    expect((await repo.findById('react-not-running'))?.status).toBe('suspended');
+
+    const noIpRunner = createMockRunner(
+      (args) => {
+        if (args[0] === 'inspect') {
+          return {
+            stdout: makeInspectJson({ running: true, status: 'running', ip: '' }),
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      undefined,
+      () => {
+        throw missingErr();
+      },
+    );
+    const service2 = createNodeProvisionerService({
+      config: baseConfig,
+      repo,
+      docker: createDockerClient(noIpRunner.runner),
+      cipher,
+    });
+    await expect(
+      service2.extendAndReactivateNode('react-no-ip', 86_400_000),
+    ).rejects.toThrow(/internal IP/);
+    expect((await repo.findById('react-no-ip'))?.status).toBe('suspended');
+  });
+
   it('enforces capacity limit, invalid plan/extend, and provisioning backup guard', async () => {
     await repo.create({
       id: 'active-1',
@@ -900,5 +1177,90 @@ describe('NodeProvisionerService (lifecycle & AES-256-GCM key sealing)', () => {
     expect(logs.tail).toBe(3);
     expect(logs.truncated).toBe(true);
     expect(logs.lines).toEqual(['line2', 'Authorization: Bearer [REDACTED]', 'line4']);
+  });
+
+  it('names backup helper containers and runs best-effort docker rm -f on kill()', async () => {
+    const execCalls: Array<readonly string[]> = [];
+    const spawnCalls: Array<readonly string[]> = [];
+    const runner: DockerRunner = {
+      exec: vi.fn(async (args) => {
+        execCalls.push(args);
+        return { stdout: '', stderr: '' };
+      }),
+      spawn: vi.fn((args) => {
+        spawnCalls.push(args);
+        return makeMockSpawn('raw');
+      }),
+    };
+
+    const docker = createDockerClient(runner);
+    const backup = docker.streamVolumeBackupTar('noid-node-1', 'img:local', true, true);
+    const args = spawnCalls[0]!;
+    const nameIdx = args.indexOf('--name');
+    expect(nameIdx).toBeGreaterThan(-1);
+    const helperName = args[nameIdx + 1]!;
+    expect(helperName).toMatch(/^noid-backup-[0-9a-f]{16}$/);
+
+    backup.kill();
+    await Promise.resolve();
+    expect(execCalls).toContainEqual(['rm', '-f', helperName]);
+  });
+});
+
+describe('Docker not-found error helpers', () => {
+  const containerMissing = [
+    'Error response from daemon: No such container: pylon-nonexistent-check-99999',
+    'Error response from daemon: No such container: pylon-nonexistent-check-99999\nfailed to start containers: pylon-nonexistent-check-99999',
+    'error: no such object: pylon-nonexistent-check-99999',
+    'Error: No such object: parano1d-shared-pool-1',
+  ];
+
+  const volumeMissing = [
+    'Error response from daemon: get pylon-nonexistent-vol-99999: no such volume',
+  ];
+
+  const falsePositives = [
+    'docker: command not found',
+    'sh: 1: docker: not found',
+    'ENOENT',
+    'Error response from daemon: No such image: pylon-nonexistent-image-99999:latest',
+    "Error response from daemon: pull access denied for pylon-nonexistent-image-99999, repository does not exist or may require 'docker login'",
+    'pull access denied / repository does not exist / image not found',
+    'Error response from daemon: network pylon-nonexistent-net-99999 not found',
+    'No such file or directory',
+  ];
+
+  it.each(containerMissing)('isDockerContainerNotFoundError matches %s', (message) => {
+    expect(isDockerContainerNotFoundError(new Error(message))).toBe(true);
+    expect(
+      isDockerContainerNotFoundError(
+        Object.assign(new Error('Command failed: docker inspect foo'), { stderr: message }),
+      ),
+    ).toBe(true);
+    expect(isDockerVolumeNotFoundError(new Error(message))).toBe(false);
+  });
+
+  it.each(volumeMissing)('isDockerVolumeNotFoundError matches %s', (message) => {
+    expect(isDockerVolumeNotFoundError(new Error(message))).toBe(true);
+    expect(
+      isDockerVolumeNotFoundError(
+        Object.assign(new Error('Command failed: docker volume rm foo'), { stderr: message }),
+      ),
+    ).toBe(true);
+    expect(isDockerContainerNotFoundError(new Error(message))).toBe(false);
+  });
+
+  it.each(falsePositives)('both helpers reject false positive: %s', (message) => {
+    expect(isDockerContainerNotFoundError(new Error(message))).toBe(false);
+    expect(isDockerVolumeNotFoundError(new Error(message))).toBe(false);
+    const withStderr = Object.assign(new Error('Command failed: docker'), { stderr: message });
+    expect(isDockerContainerNotFoundError(withStderr)).toBe(false);
+    expect(isDockerVolumeNotFoundError(withStderr)).toBe(false);
+  });
+
+  it('both helpers reject ENOENT error object with code', () => {
+    const enoent = Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' });
+    expect(isDockerContainerNotFoundError(enoent)).toBe(false);
+    expect(isDockerVolumeNotFoundError(enoent)).toBe(false);
   });
 });

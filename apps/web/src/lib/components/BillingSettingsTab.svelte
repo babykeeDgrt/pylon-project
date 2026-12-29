@@ -1,71 +1,130 @@
 <script lang="ts">
-	import type { BillingEvent, NodeStatusResponse, PlanSpec } from '@noid-cloud/shared';
-	import { ApiError, destroyNode } from '$lib/api';
 	import {
-		computeGraceDeletionDate,
-		formatBillingEventType,
-		formatDate,
-		formatTimestamp,
-		type ActiveNodeContext
-	} from '$lib/format';
+		MAX_RPC_ALLOWED_ORIGINS,
+		PYLON_RPC_ERROR_CODES,
+		type PlanSpec,
+		type PublicNodeSummary
+	} from '@noid-cloud/shared';
+	import { ApiError, destroyNode, updateNodeAllowedOrigins } from '$lib/api';
+	import {
+		formatRpcAllowedOriginsInput,
+		getRpcAllowedOriginsSummary,
+		parseRpcAllowedOriginsInput
+	} from '$lib/console-helpers';
+	import type { ActiveNodeContext } from '$lib/format';
+	import CopyField from './CopyField.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
 		node,
 		accessToken,
-		nodeStatus,
-		billingEvents,
 		planSpec,
-		suspendedGraceDays,
 		nodeGone,
+		onNodeUpdated,
 		onDeleted,
 		onUnauthorized,
 		onAnnounce
 	}: {
 		node: ActiveNodeContext;
 		accessToken: string;
-		nodeStatus: NodeStatusResponse | null;
-		billingEvents: BillingEvent[];
 		planSpec: PlanSpec;
-		suspendedGraceDays: number;
 		nodeGone: boolean;
+		onNodeUpdated?: (node: PublicNodeSummary) => void;
 		onDeleted: (message: string) => void;
-		onUnauthorized: () => void;
+		onUnauthorized: (failedToken?: string) => void;
 		onAnnounce: (message: string) => void;
 	} = $props();
+
+	let savedOrigins = $derived(node.allowedOrigins ?? []);
+	let originsInput = $state('');
+	let originsError = $state<string | null>(null);
+	let originsSaved = $state<string | null>(null);
+	let savingOrigins = $state(false);
+	let lastSyncedOriginsKey = '';
 
 	let confirmingDestroy = $state(false);
 	let destroying = $state(false);
 	let destroyError = $state<string | null>(null);
 
-	let effectiveStatus = $derived(nodeGone ? 'deleted' : (nodeStatus?.status ?? node.status));
-	let effectivePaidUntil = $derived(nodeStatus?.paidUntil ?? node.paidUntil);
-	let effectiveSuspendedAt = $derived(nodeStatus?.suspendedAt ?? node.suspendedAt);
-	let graceDeletionIso = $derived(
-		effectiveStatus === 'suspended'
-			? computeGraceDeletionDate(effectiveSuspendedAt, suspendedGraceDays)
-			: null
+	let originsSummary = $derived(getRpcAllowedOriginsSummary(savedOrigins));
+	let originsDirty = $derived(
+		originsInput.trim() !== formatRpcAllowedOriginsInput(savedOrigins).trim()
 	);
 
-	let statusLabel = $derived(
-		effectiveStatus === 'active'
-			? 'Active'
-			: effectiveStatus === 'suspended'
-				? 'Suspended'
-				: effectiveStatus === 'provisioning'
-					? 'Provisioning'
-					: 'Deleted'
-	);
+	$effect(() => {
+		const syncKey = `${node.nodeId}::${savedOrigins.join('|')}`;
+		if (syncKey !== lastSyncedOriginsKey) {
+			lastSyncedOriginsKey = syncKey;
+			originsInput = formatRpcAllowedOriginsInput(savedOrigins);
+			originsError = null;
+		}
+	});
 
-	let statusClass = $derived(
-		effectiveStatus === 'active'
-			? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-200'
-			: effectiveStatus === 'suspended'
-				? 'border-amber-500/40 bg-amber-950/60 text-amber-200'
-				: effectiveStatus === 'provisioning'
-					? 'border-sky-500/40 bg-sky-950/60 text-sky-200'
-					: 'border-zinc-700 bg-zinc-800 text-zinc-300'
-	);
+	function handleWindowKeydown(event: KeyboardEvent) {
+		if (event.key === 'Escape' && confirmingDestroy && !destroying) {
+			confirmingDestroy = false;
+			destroyError = null;
+		}
+	}
+
+	async function persistNodeOrigins(nextOrigins: string[], successMessage: string) {
+		originsError = null;
+		originsSaved = null;
+		savingOrigins = true;
+		const tokenUsed = accessToken;
+		try {
+			const res = await updateNodeAllowedOrigins(node.nodeId, tokenUsed, nextOrigins);
+			const updatedOrigins = res.node.allowedOrigins ?? [];
+			lastSyncedOriginsKey = `${res.node.nodeId}::${updatedOrigins.join('|')}`;
+			originsInput = formatRpcAllowedOriginsInput(updatedOrigins);
+			onNodeUpdated?.(res.node);
+			originsSaved = successMessage;
+			onAnnounce(successMessage);
+		} catch (err) {
+			if (err instanceof ApiError && err.status === 401) {
+				onUnauthorized(tokenUsed);
+				return;
+			}
+			const message =
+				err instanceof ApiError
+					? err.message
+					: 'Failed to update allowed RPC origins. Try again.';
+			originsError = message;
+			onAnnounce(message);
+		} finally {
+			savingOrigins = false;
+		}
+	}
+
+	async function handleSaveOrigins(event: SubmitEvent) {
+		event.preventDefault();
+		originsError = null;
+		originsSaved = null;
+		const parsed = parseRpcAllowedOriginsInput(originsInput);
+		if (!parsed.ok) {
+			originsError = parsed.error;
+			onAnnounce(parsed.error);
+			return;
+		}
+		const message =
+			parsed.origins.length === 0
+				? 'Allowed RPC origins cleared. Any origin can now call this node.'
+				: `Saved ${parsed.origins.length} allowed RPC ${parsed.origins.length === 1 ? 'origin' : 'origins'}.`;
+		await persistNodeOrigins(parsed.origins, message);
+	}
+
+	async function handleClearOrigins() {
+		await persistNodeOrigins(
+			[],
+			'Allowed RPC origins cleared. Any origin can now call this node.'
+		);
+	}
+
+	function handleResetOrigins() {
+		originsInput = formatRpcAllowedOriginsInput(savedOrigins);
+		originsError = null;
+		originsSaved = null;
+	}
 
 	async function handleConfirmDestroy() {
 		destroying = true;
@@ -75,7 +134,7 @@
 			onDeleted(`Node ${node.nodeId} terminated and deleted.`);
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 401) {
-				onUnauthorized();
+				onUnauthorized(accessToken);
 				return;
 			}
 			const message =
@@ -88,184 +147,197 @@
 	}
 </script>
 
-<div class="space-y-6">
-	<!-- Billing Section -->
-	<section
-		data-testid="billing-section"
-		aria-labelledby="billing-heading"
-		class="space-y-5 rounded-xl border border-zinc-800 bg-zinc-900/70 p-5 sm:p-6"
-	>
-		<div class="flex flex-wrap items-start justify-between gap-3">
-			<div>
-				<div class="flex flex-wrap items-center gap-2.5">
-					<h2 id="billing-heading" class="text-base font-semibold text-zinc-100">Billing</h2>
-					<span
-						data-testid="payment-rails-badge"
-						class="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-950/60 px-2.5 py-0.5 text-[11px] font-medium text-sky-200"
-					>
-						<Icon name="credit-card" class="h-3 w-3" />
-						<span>Payment rails coming soon</span>
-					</span>
-				</div>
-				<p class="mt-1 text-xs leading-relaxed text-zinc-400">
-					Subscription status and history for your dedicated Parano1d node.
-				</p>
-			</div>
+<svelte:window onkeydown={handleWindowKeydown} />
 
+<div class="space-y-4">
+	<!-- Node Metadata Card -->
+	<section class="card space-y-4 p-4 sm:p-5" aria-labelledby="node-metadata-heading">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h2 id="node-metadata-heading" class="text-sm font-semibold text-[var(--text)]">
+				Node Metadata
+			</h2>
+			<span class="tier-badge tier-badge-premium">Premium</span>
+		</div>
+
+		<CopyField
+			id="settings-node-id-field"
+			label="Node ID"
+			value={node.nodeId}
+			wrap={true}
+			valueTestId="settings-node-id"
+			copyTestId="settings-copy-node-id-button"
+			copyAriaLabel="Copy full Node ID"
+			{onAnnounce}
+		/>
+
+		<div class="inset-box flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+			<span class="text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
+				Resources
+			</span>
 			<span
-				data-testid="billing-status-pill"
-				class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold {statusClass}"
+				data-testid="settings-node-spec"
+				class="font-mono text-xs font-medium text-[var(--text)]"
 			>
-				{statusLabel}
+				{planSpec.cpu} · {planSpec.ram}
 			</span>
 		</div>
+	</section>
 
-		<!-- Plan & Renewal Readout -->
-		<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-			<div class="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
-				<p class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Plan</p>
-				<p class="mt-1.5 text-sm font-semibold text-zinc-100">{planSpec.name}</p>
-				<p class="mt-0.5 font-mono text-xs text-zinc-400">
-					{planSpec.cpu} · {planSpec.ram}
+	<!-- Allowed RPC Origins Card -->
+	<section
+		data-testid="node-origins-card"
+		class="card space-y-4 p-4 sm:p-5"
+		aria-labelledby="node-origins-heading"
+	>
+		<div class="flex flex-wrap items-start justify-between gap-2">
+			<div class="space-y-1">
+				<div class="flex flex-wrap items-center gap-2">
+					<h2 id="node-origins-heading" class="text-sm font-semibold text-[var(--text)]">
+						Allowed RPC Origins
+					</h2>
+					<span
+						data-testid="node-origins-badge"
+						class="tag {savedOrigins.length === 0 ? 'tone-zinc' : 'tone-sky'}"
+					>
+						{originsSummary}
+					</span>
+				</div>
+				<p class="text-xs leading-relaxed text-[var(--text-muted)]">
+					Restrict browser origins allowed to call
+					<code class="font-mono text-[var(--text)]">{node.rpcUrl}</code>. Leave empty to allow any
+					origin (including curl and server clients).
 				</p>
-			</div>
-
-			<div class="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
-				<p class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Paid Until</p>
-				<p data-testid="billing-paid-until" class="mt-1.5 text-sm font-semibold text-zinc-100">
-					{formatDate(effectivePaidUntil)}
-				</p>
-				<p class="mt-0.5 text-xs text-zinc-500">
-					{formatTimestamp(effectivePaidUntil)}
-				</p>
-			</div>
-
-			<div class="rounded-lg border border-zinc-800 bg-zinc-950 p-4 sm:col-span-2 lg:col-span-1">
-				<p class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-					{effectiveStatus === 'suspended' ? 'Grace Retention Deadline' : 'Grace Policy'}
-				</p>
-				{#if effectiveStatus === 'suspended' && effectiveSuspendedAt}
-					<p data-testid="billing-grace-deadline" class="mt-1.5 text-sm font-semibold text-amber-300">
-						{graceDeletionIso ? formatDate(graceDeletionIso) : '—'}
-					</p>
-					<p class="mt-0.5 text-xs text-zinc-400">
-						Suspended since {formatDate(effectiveSuspendedAt)} ({suspendedGraceDays}-day retention)
-					</p>
-				{:else}
-					<p class="mt-1.5 text-sm font-semibold text-zinc-100">
-						{suspendedGraceDays} days sealed
-					</p>
-					<p class="mt-0.5 text-xs text-zinc-400">
-						Keys sealed with AES-256-GCM if suspended
-					</p>
-				{/if}
 			</div>
 		</div>
 
-		<!-- Coming-Soon Payment Actions -->
-		<div class="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
-			<button
-				type="button"
-				data-testid="pay-noid-button"
-				disabled
-				title="NOID payments coming soon"
-				class="inline-flex cursor-not-allowed items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-500"
+		{#if savedOrigins.length > 0}
+			<ul
+				data-testid="node-origins-list"
+				class="flex flex-wrap gap-1.5"
+				aria-label="Current allowed RPC origins"
 			>
-				<Icon name="wallet" class="h-4 w-4" />
-				<span>Pay with NOID</span>
-			</button>
+				{#each savedOrigins as origin (origin)}
+					<li class="method-chip font-mono break-all text-[var(--sky-text)] border-[var(--sky-border)] bg-[var(--sky-soft)]">
+						{origin}
+					</li>
+				{/each}
+			</ul>
+		{/if}
 
-			<button
-				type="button"
-				data-testid="pay-card-button"
-				disabled
-				title="Card payments coming soon"
-				class="inline-flex cursor-not-allowed items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-500"
-			>
-				<Icon name="credit-card" class="h-4 w-4" />
-				<span>Pay with Card</span>
-			</button>
-
-			<p class="text-xs text-zinc-400">
-				Automated renewal checkout is rolling out soon. Backups remain accessible even if a node
-				is suspended.
-			</p>
-		</div>
-
-		<!-- Billing Events History -->
-		<div class="space-y-2.5">
-			<h3 id="billing-events-caption" class="text-xs font-semibold uppercase tracking-wider text-zinc-300">
-				Recent Billing Events
-			</h3>
-
-			{#if billingEvents.length === 0}
-				<div
-					data-testid="billing-events-empty"
-					class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 px-4 py-8 text-center text-xs text-zinc-400"
+		<form class="space-y-3" onsubmit={handleSaveOrigins} novalidate>
+			<div class="space-y-1.5">
+				<label
+					for="node-origins-input"
+					class="text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]"
 				>
-					No billing events recorded for this account yet.
-				</div>
-			{:else}
-				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-				<div
-					tabindex="0"
-					role="region"
-					aria-labelledby="billing-events-caption"
-					class="billing-table-wrapper rounded-lg border border-zinc-800 bg-zinc-950"
+					Origin Allowlist
+				</label>
+				<textarea
+					id="node-origins-input"
+					data-testid="node-origins-input"
+					rows="3"
+					spellcheck="false"
+					disabled={nodeGone || savingOrigins}
+					bind:value={originsInput}
+					placeholder={"https://app.example.com\nhttp://127.0.0.1:5173"}
+					aria-invalid={originsError ? 'true' : 'false'}
+					aria-describedby="node-origins-help{originsError ? ' node-origins-error' : ''}"
+					oninput={() => {
+						if (originsError) originsError = null;
+						if (originsSaved) originsSaved = null;
+					}}
+					class="textarea w-full text-xs"
+				></textarea>
+				<p id="node-origins-help" class="text-[11px] leading-relaxed text-[var(--text-subtle)]">
+					One origin per line or comma-separated. Max {MAX_RPC_ALLOWED_ORIGINS} exact
+					<code class="font-mono">http(s)://host[:port]</code> origins — no wildcards, paths, or
+					trailing slashes. When set, requests without a matching
+					<code class="font-mono">Origin</code> header (including CLI tools) return
+					<code class="font-mono">{PYLON_RPC_ERROR_CODES.ORIGIN_DENIED}</code>.
+				</p>
+			</div>
+
+			{#if originsError}
+				<p
+					id="node-origins-error"
+					data-testid="node-origins-error"
+					role="alert"
+					class="flex items-start gap-1.5 text-xs text-[var(--rose-text)]"
 				>
-					<table data-testid="billing-events-table" class="billing-table w-full text-left text-xs">
-						<caption class="visually-hidden">Recent billing events</caption>
-						<thead class="bg-zinc-900/95 text-[11px] uppercase tracking-wider text-zinc-400">
-							<tr>
-								<th scope="col" class="border-b border-zinc-800 px-4 py-2.5 font-semibold">Event</th>
-								<th scope="col" class="border-b border-zinc-800 px-4 py-2.5 font-semibold">Amount</th>
-								<th scope="col" class="border-b border-zinc-800 px-4 py-2.5 font-semibold">Status</th>
-								<th scope="col" class="border-b border-zinc-800 px-4 py-2.5 font-semibold">Date</th>
-							</tr>
-						</thead>
-						<tbody class="divide-y divide-zinc-800/80 text-zinc-200">
-							{#each billingEvents as event (event.id)}
-								<tr>
-									<th scope="row" class="px-4 py-3 font-medium text-zinc-100">
-										{formatBillingEventType(event.eventType)}
-									</th>
-									<td data-label="Amount" class="px-4 py-3 font-mono tabular-nums text-zinc-300">
-										{event.amountDisplay}
-									</td>
-									<td data-label="Status" class="px-4 py-3">
-										<span
-											class="inline-flex rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200"
-										>
-											{event.status}
-										</span>
-									</td>
-									<td data-label="Date" class="px-4 py-3 text-zinc-400 whitespace-nowrap">
-										{formatTimestamp(event.createdAt)}
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
+					<Icon name="warning" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+					<span>{originsError}</span>
+				</p>
 			{/if}
-		</div>
+
+			{#if originsSaved}
+				<p
+					data-testid="node-origins-saved"
+					role="status"
+					class="banner banner-emerald items-center justify-start gap-2 text-xs"
+				>
+					<Icon name="check" class="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+					<span>{originsSaved}</span>
+				</p>
+			{/if}
+
+			<div class="flex flex-wrap items-center justify-end gap-2">
+				{#if savedOrigins.length > 0}
+					<button
+						type="button"
+						data-testid="node-origins-clear-button"
+						disabled={nodeGone || savingOrigins}
+						onclick={() => void handleClearOrigins()}
+						class="btn btn-sm"
+					>
+						Allow Any Origin
+					</button>
+				{/if}
+				{#if originsDirty}
+					<button
+						type="button"
+						data-testid="node-origins-reset-button"
+						disabled={nodeGone || savingOrigins}
+						onclick={handleResetOrigins}
+						class="btn btn-ghost btn-sm"
+					>
+						Reset
+					</button>
+				{/if}
+				<button
+					type="submit"
+					data-testid="node-origins-save-button"
+					disabled={nodeGone || savingOrigins}
+					class="btn btn-primary btn-sm"
+				>
+					{#if savingOrigins}
+						<Icon name="spinner" class="h-3.5 w-3.5" />
+						<span>Saving…</span>
+					{:else}
+						<span>Save Origins</span>
+					{/if}
+				</button>
+			</div>
+		</form>
 	</section>
 
 	<!-- Danger Zone -->
 	<section
 		data-testid="danger-zone"
 		aria-labelledby="danger-zone-heading"
-		class="space-y-4 rounded-xl border border-rose-500/40 bg-rose-950/20 p-5 sm:p-6"
+		class="card space-y-4 border-[var(--rose-border)] p-4 sm:p-5"
+		style="background: color-mix(in srgb, var(--rose-soft) 55%, var(--surface));"
 	>
-		<div class="flex items-start gap-3">
-			<Icon name="warning" class="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+		<div class="flex items-start gap-2.5">
+			<Icon name="warning" class="mt-0.5 h-4 w-4 shrink-0 text-[var(--rose-text)]" />
 			<div>
-				<h2 id="danger-zone-heading" class="text-base font-semibold text-rose-100">Danger Zone</h2>
-				<p class="mt-1 text-xs leading-relaxed text-rose-200/80">
-					Terminating this node permanently stops the container, removes its volume and any sealed
-					keys, and frees your account slot. Download a <code class="font-mono">.tar.gz</code>
-					backup in <strong class="font-medium text-rose-100">Node Wallet &amp; Backup</strong>
-					before continuing — this action cannot be undone.
+				<h2 id="danger-zone-heading" class="text-sm font-semibold text-[var(--rose-text)]">
+					Danger Zone
+				</h2>
+				<p class="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+					Terminating permanently stops this container, removes its volume and keys, and frees your
+					account slot. Download a backup in
+					<strong class="font-medium text-[var(--text)]">Wallet &amp; Backup</strong> first — this
+					action cannot be undone.
 				</p>
 			</div>
 		</div>
@@ -274,11 +346,11 @@
 			<div
 				data-testid="destroy-confirm-panel"
 				role="alert"
-				class="flex flex-col gap-3 rounded-lg border border-rose-500/60 bg-rose-950/60 p-4 sm:flex-row sm:items-center sm:justify-between"
+				class="banner banner-rose flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
 			>
-				<p class="text-xs font-medium text-rose-100">
-					Permanently terminate <code class="font-mono text-rose-200">{node.nodeId}</code> and wipe
-					its volume?
+				<p class="text-xs leading-relaxed">
+					Permanently terminate <code class="font-mono break-all">{node.nodeId}</code> and wipe its
+					volume?
 				</p>
 				<div class="flex shrink-0 items-center gap-2">
 					<button
@@ -286,7 +358,7 @@
 						data-testid="confirm-destroy-button"
 						disabled={destroying}
 						onclick={handleConfirmDestroy}
-						class="inline-flex items-center gap-1.5 rounded-md border border-rose-400/70 bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
+						class="btn btn-danger-solid btn-sm"
 					>
 						{#if destroying}
 							<Icon name="spinner" class="h-3.5 w-3.5" />
@@ -304,15 +376,14 @@
 							confirmingDestroy = false;
 							destroyError = null;
 						}}
-						class="rounded-md border border-zinc-600 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+						class="btn btn-sm"
 					>
 						Cancel
 					</button>
 				</div>
 			</div>
 		{:else}
-			<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-				<span class="text-xs text-rose-200/80">Node ID: <code class="font-mono">{node.nodeId}</code></span>
+			<div class="flex flex-wrap items-center justify-end">
 				<button
 					type="button"
 					data-testid="destroy-button"
@@ -321,7 +392,7 @@
 						confirmingDestroy = true;
 						destroyError = null;
 					}}
-					class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/60 bg-rose-950/70 px-4 py-2 text-xs font-semibold text-rose-100 transition hover:border-rose-400 hover:bg-rose-900/80 disabled:cursor-not-allowed disabled:opacity-50"
+					class="btn btn-danger btn-sm"
 				>
 					<Icon name="trash" class="h-3.5 w-3.5" />
 					<span>Terminate Node</span>
@@ -333,7 +404,7 @@
 			<p
 				data-testid="destroy-error"
 				role="alert"
-				class="flex items-center gap-2 text-xs text-rose-300"
+				class="flex items-center gap-2 text-xs text-[var(--rose-text)]"
 			>
 				<Icon name="warning" class="h-3.5 w-3.5 shrink-0" />
 				<span>{destroyError}</span>
@@ -341,70 +412,3 @@
 		{/if}
 	</section>
 </div>
-
-<style>
-	.billing-table-wrapper {
-		overflow: auto;
-		max-inline-size: 100%;
-		max-block-size: min(420px, 70vh);
-		container-type: inline-size;
-	}
-
-	.billing-table {
-		border-collapse: separate;
-		border-spacing: 0;
-	}
-
-	.billing-table thead {
-		position: sticky;
-		inset-block-start: 0;
-		z-index: 1;
-	}
-
-	.billing-table tbody th {
-		position: sticky;
-		inset-inline-start: 0;
-		background: #09090b;
-	}
-
-	@container (width < 560px) {
-		.billing-table,
-		.billing-table thead,
-		.billing-table tbody,
-		.billing-table tr,
-		.billing-table th,
-		.billing-table td {
-			display: block;
-		}
-
-		.billing-table thead {
-			display: none;
-		}
-
-		.billing-table tbody tr {
-			border-bottom: 1px solid #27272a;
-			padding-block: 0.5rem;
-		}
-
-		.billing-table tbody tr:last-child {
-			border-bottom: none;
-		}
-
-		.billing-table tbody th {
-			position: static;
-			background: transparent;
-			padding-block: 0.375rem;
-		}
-
-		.billing-table tbody td {
-			padding-block: 0.25rem;
-		}
-
-		.billing-table tbody td::before {
-			content: attr(data-label) ': ';
-			color: #a1a1aa;
-			font-family: ui-sans-serif, system-ui, sans-serif;
-			font-weight: 600;
-		}
-	}
-</style>

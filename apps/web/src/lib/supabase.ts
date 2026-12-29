@@ -27,7 +27,8 @@ export function getSupabaseClient(config: PublicConfigResponse): SupabaseClient 
 		auth: {
 			persistSession: true,
 			autoRefreshToken: true,
-			detectSessionInUrl: true
+			detectSessionInUrl: true,
+			storage: typeof window !== 'undefined' ? window.sessionStorage : undefined
 		}
 	});
 	cachedKey = key;

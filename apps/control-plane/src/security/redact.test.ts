@@ -100,4 +100,37 @@ describe('security/redact', () => {
     ]);
     expect(sanitizeLogLines('')).toEqual([]);
   });
+
+  it('strips residual C0/DEL/CR control characters while preserving newline and tab', () => {
+    expect(stripAnsi('a\x00b\x07c\rd\te\x7ff\ng')).toBe('abcd\tef\ng');
+  });
+
+  it('redacts trailing base64 padding, pyl_sk keys, DB URLs, JWTs, and configured hex master keys', () => {
+    const fakeHexMasterKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const unrelatedBlockHash = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
+    const b64KeyWithPad = 'AbCdEfGhIj0123456789KlMnOpQrStUvWxYz0123456=';
+    const sharedKey = 'pyl_sk_abcd1234efgh5678ijkl9012';
+    const dbUrl = 'postgresql://admin:s3cr3tpass@db.internal:5432/pylon';
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.qa_fake_service_role_sig';
+
+    const input = [
+      `master_b64=${b64KeyWithPad}`,
+      `raw_b64 ${b64KeyWithPad}`,
+      `key=${sharedKey}`,
+      `db=${dbUrl}`,
+      `jwt=${jwt}`,
+      `hex=${fakeHexMasterKey}`,
+      `tip=${unrelatedBlockHash}`,
+    ].join(' ');
+
+    const result = redactSecrets(input, [fakeHexMasterKey]);
+    expect(result).toContain('master_b64=[REDACTED]');
+    expect(result).not.toContain('[REDACTED]=');
+    expect(result).toContain('raw_b64 [REDACTED]');
+    expect(result).not.toContain(sharedKey);
+    expect(result).not.toContain('s3cr3tpass');
+    expect(result).not.toContain(jwt);
+    expect(result).not.toContain(fakeHexMasterKey);
+    expect(result).toContain(unrelatedBlockHash);
+  });
 });

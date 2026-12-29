@@ -5,6 +5,9 @@ import type {
   NodePlan,
   NodeRecord,
   NodeStatus,
+  RevokeSharedApiKeyResponse,
+  SharedApiKeyRecord,
+  SharedApiKeySummary,
 } from '@noid-cloud/shared';
 
 export class DuplicateUserNodeError extends Error {
@@ -27,6 +30,7 @@ export interface CreateNodeRecordInput {
   tokenHash: string;
   status?: NodeStatus;
   plan?: NodePlan;
+  allowedOrigins?: string[];
   paidUntil: string;
   suspendedAt?: string | null;
   meta?: NodeEncryptedMeta | null;
@@ -70,11 +74,41 @@ export interface NodesStore {
   listDueForDeletion(graceCutoffIso: string): Promise<NodeRecord[]>;
   markDeleted(id: string): Promise<boolean>;
   updateTokenHash(id: string, tokenHash: string): Promise<boolean>;
+  updateAllowedOrigins(nodeId: string, allowedOrigins: string[]): Promise<NodeRecord | null>;
   recordRpcMetric(nodeId: string, isError: boolean, timestampIso?: string): Promise<void>;
   getRpcMetrics(nodeId: string): Promise<NodeMetrics>;
   recordBillingEvent(input: CreateBillingEventInput): Promise<BillingEvent>;
   listBillingEvents(userId: string, limit?: number): Promise<BillingEvent[]>;
   decryptMeta(record: NodeRecord): NodeEncryptedMeta | null;
   ping(): Promise<boolean>;
+  close(): void;
+}
+
+export interface CreateSharedApiKeyInput {
+  id?: string;
+  userId: string;
+  label: string;
+  keyPrefix: string;
+  keyHash: string;
+  rateLimitRpm?: number;
+  allowedOrigins?: string[];
+  createdAt?: string;
+}
+
+export interface SharedApiKeysStore {
+  create(input: CreateSharedApiKeyInput): Promise<SharedApiKeySummary>;
+  findActiveByHash(keyHash: string): Promise<SharedApiKeyRecord | null>;
+  listByUserId(userId: string): Promise<SharedApiKeySummary[]>;
+  updateAllowedOriginsByIdForUser(
+    id: string,
+    userId: string,
+    allowedOrigins: string[],
+  ): Promise<SharedApiKeySummary | null>;
+  revokeByIdForUser(
+    id: string,
+    userId: string,
+    revokedAtIso?: string,
+  ): Promise<RevokeSharedApiKeyResponse | null>;
+  touchLastUsed(id: string, timestampIso?: string): Promise<void>;
   close(): void;
 }

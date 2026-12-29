@@ -74,9 +74,13 @@ export class RateLimiter {
   }
 
   /**
-   * Consumes one token for `key` and returns the rate-limit decision and metadata.
+   * Consumes `cost` tokens (default `1`) for `key` and returns the rate-limit decision and metadata.
+   * Denials are atomic and do not mutate the bucket.
    */
-  check(key: string): RateLimitResult {
+  check(key: string, cost = 1): RateLimitResult {
+    if (!Number.isInteger(cost) || cost < 1) {
+      throw new RangeError(`RateLimiter cost must be a positive integer (got ${cost})`);
+    }
     const nowMs = this.now();
 
     if (nowMs - this.lastPruneMs >= this.pruneIntervalMs || this.buckets.size >= this.maxBuckets) {
@@ -85,25 +89,33 @@ export class RateLimiter {
 
     const existing = this.buckets.get(key);
     if (!existing || nowMs >= existing.resetAtMs) {
+      if (cost > this.limit) {
+        const resetAtMs = nowMs + this.windowMs;
+        return {
+          allowed: false,
+          limit: this.limit,
+          remaining: 0,
+          resetAtMs,
+          retryAfterSeconds: Math.max(1, Math.ceil(this.windowMs / 1000)),
+        };
+      }
+
       if (!existing && this.buckets.size >= this.maxBuckets) {
-        const oldestKey = this.buckets.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.buckets.delete(oldestKey);
-        }
+        this.evictOne();
       }
 
       const resetAtMs = nowMs + this.windowMs;
-      this.buckets.set(key, { count: 1, resetAtMs });
+      this.buckets.set(key, { count: cost, resetAtMs });
       return {
         allowed: true,
         limit: this.limit,
-        remaining: Math.max(0, this.limit - 1),
+        remaining: Math.max(0, this.limit - cost),
         resetAtMs,
         retryAfterSeconds: 0,
       };
     }
 
-    if (existing.count >= this.limit) {
+    if (existing.count + cost > this.limit) {
       const retryAfterMs = Math.max(1, existing.resetAtMs - nowMs);
       return {
         allowed: false,
@@ -114,7 +126,7 @@ export class RateLimiter {
       };
     }
 
-    existing.count += 1;
+    existing.count += cost;
     return {
       allowed: true,
       limit: this.limit,
@@ -122,6 +134,38 @@ export class RateLimiter {
       resetAtMs: existing.resetAtMs,
       retryAfterSeconds: 0,
     };
+  }
+
+  /**
+   * Evicts a single bucket when at capacity after expired-bucket pruning.
+   * Prefers the least-loaded active bucket (earliest reset tie-breaker) so a flood of
+   * fresh keys cannot evict heavily penalized/rate-limited buckets.
+   */
+  private evictOne(): void {
+    let victimKey: string | undefined;
+    let victimLimited = true;
+    let victimCount = Number.POSITIVE_INFINITY;
+    let victimResetAtMs = Number.POSITIVE_INFINITY;
+
+    for (const [key, bucket] of this.buckets) {
+      const isLimited = bucket.count >= this.limit;
+      if (
+        victimKey === undefined ||
+        (victimLimited && !isLimited) ||
+        (victimLimited === isLimited &&
+          (bucket.count < victimCount ||
+            (bucket.count === victimCount && bucket.resetAtMs < victimResetAtMs)))
+      ) {
+        victimKey = key;
+        victimLimited = isLimited;
+        victimCount = bucket.count;
+        victimResetAtMs = bucket.resetAtMs;
+      }
+    }
+
+    if (victimKey !== undefined) {
+      this.buckets.delete(victimKey);
+    }
   }
 
   /**
@@ -178,21 +222,35 @@ export interface ClientIpOptions {
    * (such as Caddy). Defaults to `false`.
    */
   trustProxy?: boolean;
+  /**
+   * Number of trusted reverse proxies appending to `X-Forwarded-For` (default `1`).
+   * Selects the `hops`-th entry from the right so client-spoofed leftmost values are ignored.
+   */
+  trustedProxyHops?: number;
 }
 
 /**
  * Extracts the client IP address for rate limiting.
- * Reads the leftmost `X-Forwarded-For` entry only when `trustProxy` is `true`,
- * falling back to `X-Real-IP`, the Node socket remote address, or `'unknown'`.
+ * Reads the rightmost untrusted `X-Forwarded-For` entry (`entries.length - trustedProxyHops`,
+ * defaulting to `1` hop from the right) only when `trustProxy` is `true`, falling back to
+ * `X-Real-IP`, the Node socket remote address, or `'unknown'`.
  */
 export function extractClientIp(c: Context, options: ClientIpOptions = {}): string {
   if (options.trustProxy === true) {
+    const rawHops = options.trustedProxyHops ?? 1;
+    const hops = Number.isInteger(rawHops) && rawHops >= 1 ? rawHops : 1;
     const forwardedFor = c.req.header('x-forwarded-for');
     if (forwardedFor !== undefined) {
-      const leftmost = forwardedFor.split(',')[0];
-      const parsed = sanitizeIp(leftmost);
-      if (parsed !== null) {
-        return parsed;
+      const entries = forwardedFor
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+      if (entries.length > 0) {
+        const idx = Math.max(0, entries.length - hops);
+        const parsed = sanitizeIp(entries[idx]);
+        if (parsed !== null) {
+          return parsed;
+        }
       }
     }
     const realIp = sanitizeIp(c.req.header('x-real-ip'));
@@ -227,6 +285,8 @@ export interface RateLimitMiddlewareOptions {
   getClientIp?: (c: Context) => string;
   /** Trust `X-Forwarded-For` / `X-Real-IP`. Defaults to `false`. */
   trustProxy?: boolean;
+  /** Number of trusted reverse proxies appending to `X-Forwarded-For` (default `1`). */
+  trustedProxyHops?: number;
   /** Optional custom `429` response factory. */
   onLimited?: (c: Context, result: RateLimitResult) => Response;
 }
@@ -237,7 +297,12 @@ export interface RateLimitMiddlewareOptions {
  */
 export function createRateLimitMiddleware(options: RateLimitMiddlewareOptions): MiddlewareHandler {
   const resolveIp =
-    options.getClientIp ?? ((c: Context) => extractClientIp(c, { trustProxy: options.trustProxy }));
+    options.getClientIp ??
+    ((c: Context) =>
+      extractClientIp(c, {
+        trustProxy: options.trustProxy,
+        trustedProxyHops: options.trustedProxyHops,
+      }));
   const prefix = options.keyPrefix ? `${options.keyPrefix}:` : '';
 
   return async (c, next) => {
@@ -267,6 +332,7 @@ export interface IpRateLimitMiddlewareOptions extends RateLimiterOptions {
   keyPrefix?: string;
   getClientIp?: (c: Context) => string;
   trustProxy?: boolean;
+  trustedProxyHops?: number;
   onLimited?: (c: Context, result: RateLimitResult) => Response;
 }
 
@@ -288,6 +354,7 @@ export function createIpRateLimitMiddleware(
     keyPrefix: options.keyPrefix,
     getClientIp: options.getClientIp,
     trustProxy: options.trustProxy,
+    trustedProxyHops: options.trustedProxyHops,
     onLimited: options.onLimited,
   });
 }

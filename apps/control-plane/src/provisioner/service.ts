@@ -23,7 +23,7 @@ import {
   type DockerSpawnResult,
 } from './docker.js';
 import { pollNodeStatus } from './status.js';
-import { rewriteTarAndGzip } from './tar.js';
+import { gzipStream, rewriteTarAndGzip } from './tar.js';
 
 const DAY_MS = 86_400_000;
 
@@ -66,8 +66,6 @@ export type NodeProvisionerConfig = Pick<
   AppConfig,
   | 'dockerNetwork'
   | 'parano1dImage'
-  | 'parano1dMockImage'
-  | 'parano1dMock'
   | 'parano1dNetwork'
   | 'maxConcurrentNodes'
   | 'paidPeriodDays'
@@ -131,7 +129,7 @@ export class NodeProvisionerService {
   }
 
   private getNodeImage(): string {
-    return this.config.parano1dMock ? this.config.parano1dMockImage : this.config.parano1dImage;
+    return this.config.parano1dImage;
   }
 
   private buildPublicRpcUrl(nodeId: string): string {
@@ -206,7 +204,6 @@ export class NodeProvisionerService {
         networkName: this.config.dockerNetwork,
         image,
         parano1dNetwork: this.config.parano1dNetwork,
-        mock: this.config.parano1dMock,
         memoryLimit: this.config.nodeMemoryLimit,
         cpuLimit: this.config.nodeCpuLimit,
       });
@@ -414,6 +411,12 @@ export class NodeProvisionerService {
       const containerTarget = node.containerId ?? formatNodeContainerName(node.id);
       await this.docker.startContainer(containerTarget);
       const inspect = await this.docker.inspectContainer(containerTarget, this.config.dockerNetwork);
+      if (!inspect.running) {
+        throw new Error(`Container ${containerTarget} is not running (state: ${inspect.status})`);
+      }
+      if (!inspect.internalIp) {
+        throw new Error(`Container ${containerTarget} did not receive an internal IP address`);
+      }
 
       const existingMeta = this.repo.decryptMeta(node) ?? {};
       await this.repo.updateContainerInfo(node.id, {
@@ -425,7 +428,7 @@ export class NodeProvisionerService {
         paidUntil: newPaidUntil,
         meta: {
           ...existingMeta,
-          internalHost: inspect.internalIp ?? existingMeta.internalHost ?? null,
+          internalHost: inspect.internalIp,
         },
       });
 
@@ -558,9 +561,33 @@ export class NodeProvisionerService {
       if (!node.containerId) {
         throw new NodeNotReadyError(nodeId);
       }
-      const spawnResult = this.docker.streamBackupTar(node.containerId, includeWallet);
+      if (!includeWallet) {
+        const spawnResult = this.docker.streamBackupTar(node.containerId, false);
+        return {
+          ...spawnResult,
+          node,
+        };
+      }
+
+      // Stream uncompressed tar out of the container and compress on the host (level 1)
+      // so gzip does not compete with `parano1d` inside the container's 1-CPU quota.
+      const source = this.docker.streamBackupTar(node.containerId, true, true);
+      const compressed = gzipStream(source.stream, { level: 1 });
+      const kill = () => {
+        compressed.abort();
+        source.kill();
+      };
+      const done = compressed.done
+        .catch((err) => {
+          kill();
+          throw err;
+        })
+        .then(() => source.done);
+
       return {
-        ...spawnResult,
+        stream: compressed.stream,
+        done,
+        kill,
         node,
       };
     }
@@ -596,9 +623,13 @@ export class NodeProvisionerService {
         },
       });
 
+      const kill = () => {
+        rewritten.abort();
+        source.kill();
+      };
       const done = rewritten.done
         .catch((err) => {
-          source.kill();
+          kill();
           throw err;
         })
         .then(() => source.done);
@@ -606,7 +637,7 @@ export class NodeProvisionerService {
       return {
         stream: rewritten.stream,
         done,
-        kill: () => source.kill(),
+        kill,
         node,
       };
     }

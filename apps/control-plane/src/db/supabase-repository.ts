@@ -11,7 +11,7 @@ import {
   type NodeRecord,
   type NodeStatus,
 } from '@noid-cloud/shared';
-import type { Cipher } from '../security/index.js';
+import { isUuid, type Cipher } from '../security/index.js';
 import {
   DuplicateUserNodeError,
   type CreateBillingEventInput,
@@ -30,6 +30,7 @@ interface NodeRow {
   token_hash: string;
   status: string;
   plan: string;
+  allowed_origins: string[] | null;
   paid_until: string;
   suspended_at: string | null;
   encrypted_meta: string | null;
@@ -53,11 +54,18 @@ interface MetricRow {
 }
 
 const NODE_COLUMNS =
-  'id, user_id, container_id, volume_name, internal_host, rpc_port, token_hash, status, plan, paid_until, suspended_at, encrypted_meta, created_at, updated_at';
+  'id, user_id, container_id, volume_name, internal_host, rpc_port, token_hash, status, plan, allowed_origins, paid_until, suspended_at, encrypted_meta, created_at, updated_at';
 const BILLING_COLUMNS = 'id, user_id, event_type, amount_display, status, created_at';
 const DEFAULT_BILLING_EVENTS_LIMIT = 50;
 const MAX_BILLING_EVENTS_LIMIT = 200;
 const METRIC_UPSERT_MAX_ATTEMPTS = 3;
+
+function parseAllowedOriginsArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.filter((entry): entry is string => typeof entry === 'string');
+}
 
 function mapRowToNodeRecord(row: NodeRow): NodeRecord {
   if (!isNodeStatus(row.status)) {
@@ -76,6 +84,7 @@ function mapRowToNodeRecord(row: NodeRow): NodeRecord {
     tokenHash: row.token_hash,
     status: row.status,
     plan: row.plan,
+    allowedOrigins: parseAllowedOriginsArray(row.allowed_origins),
     paidUntil: row.paid_until,
     suspendedAt: row.suspended_at,
     encryptedMeta: row.encrypted_meta,
@@ -157,6 +166,7 @@ export class SupabaseNodesRepository implements NodesStore {
         token_hash: input.tokenHash,
         status,
         plan,
+        allowed_origins: input.allowedOrigins ? [...input.allowedOrigins] : [],
         paid_until: input.paidUntil,
         suspended_at: input.suspendedAt ?? null,
         encrypted_meta: encryptedMeta,
@@ -177,6 +187,9 @@ export class SupabaseNodesRepository implements NodesStore {
   }
 
   async findById(id: string): Promise<NodeRecord | null> {
+    if (!isUuid(id)) {
+      return null;
+    }
     const { data, error } = await this.client
       .from('nodes')
       .select(NODE_COLUMNS)
@@ -246,6 +259,9 @@ export class SupabaseNodesRepository implements NodesStore {
     status: NodeStatus,
     extra?: { suspendedAt?: string | null; paidUntil?: string },
   ): Promise<boolean> {
+    if (!isUuid(id)) {
+      return false;
+    }
     if (!isNodeStatus(status)) {
       throw new Error(`Invalid node status: ${String(status)}`);
     }
@@ -273,6 +289,9 @@ export class SupabaseNodesRepository implements NodesStore {
   }
 
   async updateContainerInfo(id: string, info: UpdateContainerInfoInput): Promise<boolean> {
+    if (!isUuid(id)) {
+      return false;
+    }
     if (info.status !== undefined && !isNodeStatus(info.status)) {
       throw new Error(`Invalid node status: ${String(info.status)}`);
     }
@@ -343,6 +362,9 @@ export class SupabaseNodesRepository implements NodesStore {
   }
 
   async markDeleted(id: string): Promise<boolean> {
+    if (!isUuid(id)) {
+      return false;
+    }
     const { data, error } = await this.client
       .from('nodes')
       .update({ status: 'deleted', updated_at: new Date().toISOString() })
@@ -356,6 +378,9 @@ export class SupabaseNodesRepository implements NodesStore {
   }
 
   async updateTokenHash(id: string, tokenHash: string): Promise<boolean> {
+    if (!isUuid(id)) {
+      return false;
+    }
     const { data, error } = await this.client
       .from('nodes')
       .update({ token_hash: tokenHash, updated_at: new Date().toISOString() })
@@ -369,6 +394,27 @@ export class SupabaseNodesRepository implements NodesStore {
     return (data?.length ?? 0) > 0;
   }
 
+  async updateAllowedOrigins(nodeId: string, allowedOrigins: string[]): Promise<NodeRecord | null> {
+    if (!isUuid(nodeId)) {
+      return null;
+    }
+    const { data, error } = await this.client
+      .from('nodes')
+      .update({
+        allowed_origins: [...allowedOrigins],
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', nodeId)
+      .neq('status', 'deleted')
+      .select(NODE_COLUMNS)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to update allowed origins for node ${nodeId}: ${error.message}`);
+    }
+    return data ? mapRowToNodeRecord(data as NodeRow) : null;
+  }
+
   /**
    * Read-and-upsert metric update for PostgREST (which lacks atomic `col = col + 1` in plain upsert).
    * Retries on concurrent write contention and avoids throwing on best-effort metrics writes.
@@ -378,6 +424,9 @@ export class SupabaseNodesRepository implements NodesStore {
     isError: boolean,
     timestampIso: string = new Date().toISOString(),
   ): Promise<void> {
+    if (!isUuid(nodeId)) {
+      return;
+    }
     const errorInc = isError ? 1 : 0;
 
     for (let attempt = 0; attempt < METRIC_UPSERT_MAX_ATTEMPTS; attempt += 1) {
@@ -430,6 +479,9 @@ export class SupabaseNodesRepository implements NodesStore {
   }
 
   async getRpcMetrics(nodeId: string): Promise<NodeMetrics> {
+    if (!isUuid(nodeId)) {
+      return { totalRequests: 0, errorCount: 0, lastRequestAt: null };
+    }
     const { data, error } = await this.client
       .from('node_metrics')
       .select('total_requests, error_count, last_request_at')

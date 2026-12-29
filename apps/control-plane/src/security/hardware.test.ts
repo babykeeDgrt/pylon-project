@@ -7,21 +7,7 @@ import {
 } from './hardware.js';
 
 describe('checkHardware', () => {
-  it('skips docker execution when mock mode is enabled', async () => {
-    const runner = vi.fn<CommandRunner>();
-    const result = await checkHardware({
-      image: 'noid-cloud/parano1d-node:mock',
-      mock: true,
-      runner,
-    });
-
-    expect(runner).not.toHaveBeenCalled();
-    expect(result.status).toBe('skipped_mock');
-    expect(result.supported).toBe(true);
-    expect(toHealthHardwareStatus(result)).toBe('skipped');
-  });
-
-  it('passes when docker command stdout contains NODE READY', async () => {
+  it('always runs docker hardware check with no mock bypass', async () => {
     const runner = vi.fn<CommandRunner>().mockResolvedValue({
       stdout: 'Checking CPU flags...\nNODE READY\n',
       stderr: '',
@@ -32,6 +18,8 @@ describe('checkHardware', () => {
       runner,
     });
 
+    expect(HARDWARE_CHECK_TIMEOUT_MS).toBe(30_000);
+    expect(runner).toHaveBeenCalledTimes(1);
     expect(runner).toHaveBeenCalledWith(
       'docker',
       ['run', '--rm', '--entrypoint', 'parano1d', 'noid-cloud/parano1d-node:local', '--check-hardware'],
@@ -85,5 +73,19 @@ describe('checkHardware', () => {
   it('maps null/undefined hardware check results to unknown', () => {
     expect(toHealthHardwareStatus(null)).toBe('unknown');
     expect(toHealthHardwareStatus(undefined)).toBe('unknown');
+  });
+
+  it('sanitizes raw execFile command lines and filesystem paths from failure messages', async () => {
+    const err = new Error('Command failed: /usr/bin/docker run --rm secret/path\nstderr dump');
+    const runner = vi.fn<CommandRunner>().mockRejectedValue(err);
+
+    const result = await checkHardware({
+      image: 'noid-cloud/parano1d-node:local',
+      runner,
+    });
+    expect(result.status).toBe('fail');
+    expect(result.message).toBe('Hardware check failed');
+    expect(result.message).not.toContain('/usr/bin/docker');
+    expect(result.message).not.toContain('stderr dump');
   });
 });

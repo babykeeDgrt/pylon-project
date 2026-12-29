@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import type { HardwareCheckStatus } from '@noid-cloud/shared';
+import { redactSecrets, stripAnsi } from './redact.js';
 
-export const HARDWARE_CHECK_TIMEOUT_MS = 15_000;
+export const HARDWARE_CHECK_TIMEOUT_MS = 30_000;
 export const HARDWARE_READY_TOKEN = 'NODE READY';
 
-export type HardwareGateStatus = 'pass' | 'fail' | 'skipped_mock';
+export type HardwareGateStatus = 'pass' | 'fail';
 
 export interface HardwareCheckResult {
   status: HardwareGateStatus;
@@ -28,7 +29,6 @@ export type CommandRunner = (
 
 export interface CheckHardwareOptions {
   image: string;
-  mock?: boolean;
   timeoutMs?: number;
   runner?: CommandRunner;
 }
@@ -65,20 +65,64 @@ function extractStream(error: unknown, field: 'stdout' | 'stderr'): string | und
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+const MAX_SAFE_HW_MESSAGE_LENGTH = 160;
+const RAW_PATH_OR_CMD_RE = /(?:\/[\w.-]+\/|\bexecFile\b|^Command failed:|[\r\n])/i;
+
+/**
+ * Produces a short, safe hardware-check status message suitable for API responses.
+ * Never exposes raw `execFile` command lines, stdout/stderr dumps, or filesystem paths.
+ */
+export function sanitizeHardwareCheckMessage(raw: string): string {
+  const cleaned = redactSecrets(stripAnsi(raw)).trim();
+  if (cleaned.length === 0) {
+    return 'Hardware check failed';
+  }
+  if (/timed?\s*out/i.test(cleaned)) {
+    return 'Hardware check failed: Command timed out';
+  }
+  if (/\bENOENT\b/.test(cleaned)) {
+    return 'Hardware check failed: ENOENT';
+  }
+  if (/\bEACCES\b/.test(cleaned)) {
+    return 'Hardware check failed: EACCES';
+  }
+  if (RAW_PATH_OR_CMD_RE.test(cleaned)) {
+    const exitCodeMatch = /\bexit(?:ed)?(?:\s+with)?\s+code\s+(\d+)\b/i.exec(cleaned);
+    if (exitCodeMatch) {
+      return `Hardware check failed: exit code ${exitCodeMatch[1]}`;
+    }
+    return 'Hardware check failed';
+  }
+  return cleaned.length > MAX_SAFE_HW_MESSAGE_LENGTH
+    ? `${cleaned.slice(0, MAX_SAFE_HW_MESSAGE_LENGTH)}…`
+    : cleaned;
+}
+
+function summarizeExecError(error: unknown): string {
+  if (typeof error === 'object' && error !== null) {
+    const rec = error as { code?: unknown; killed?: unknown; message?: unknown };
+    if (rec.killed === true) {
+      return 'Command timed out';
+    }
+    if (typeof rec.code === 'string' && /^[A-Z0-9_]+$/.test(rec.code)) {
+      return rec.code;
+    }
+    if (typeof rec.code === 'number' && Number.isInteger(rec.code)) {
+      return `exit code ${rec.code}`;
+    }
+    if (typeof rec.message === 'string') {
+      return rec.message;
+    }
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Verifies host CPU hardware compatibility via `parano1d --check-hardware` inside the node image.
- * Automatically skips and succeeds when `mock` (`PARANO1D_MOCK=1`) is enabled.
+ * Always runs the real hardware gate and fails closed on any error or missing `NODE READY` token.
  */
 export async function checkHardware(options: CheckHardwareOptions): Promise<HardwareCheckResult> {
   const checkedAt = new Date().toISOString();
-  if (options.mock === true) {
-    return {
-      status: 'skipped_mock',
-      supported: true,
-      message: 'Hardware check skipped because PARANO1D_MOCK=1',
-      checkedAt,
-    };
-  }
 
   const runner = options.runner ?? defaultExecRunner;
   const timeout = options.timeoutMs ?? HARDWARE_CHECK_TIMEOUT_MS;
@@ -105,13 +149,14 @@ export async function checkHardware(options: CheckHardwareOptions): Promise<Hard
       checkedAt,
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const summary = summarizeExecError(error);
+    const message = sanitizeHardwareCheckMessage(`Hardware check failed: ${summary}`);
     const stdout = extractStream(error, 'stdout');
     const stderr = extractStream(error, 'stderr');
     return {
       status: 'fail',
       supported: false,
-      message: `Hardware check failed: ${message}`,
+      message,
       ...(stdout !== undefined ? { stdout } : {}),
       ...(stderr !== undefined ? { stderr } : {}),
       checkedAt,
@@ -133,7 +178,5 @@ export function toHealthHardwareStatus(
       return 'pass';
     case 'fail':
       return 'fail';
-    case 'skipped_mock':
-      return 'skipped';
   }
 }

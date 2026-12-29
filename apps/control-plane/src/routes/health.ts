@@ -1,7 +1,11 @@
 import { Hono } from 'hono';
 import type { DatabaseHealthStatus, HealthCheckStatus, HealthResponse } from '@noid-cloud/shared';
 import type { NodesStore } from '../db/types.js';
-import { toHealthHardwareStatus, type HardwareCheckResult } from '../security/hardware.js';
+import {
+  sanitizeHardwareCheckMessage,
+  toHealthHardwareStatus,
+  type HardwareCheckResult,
+} from '../security/hardware.js';
 
 export interface HealthRouteDeps {
   repo: Pick<NodesStore, 'ping' | 'countActive'>;
@@ -34,7 +38,7 @@ export function createHealthRoute(deps: HealthRouteDeps): Hono {
     const hwResult = deps.getHardwareCheck();
     const hardwareCheck = toHealthHardwareStatus(hwResult);
 
-    const isHealthy = db === 'ok' && (hardwareCheck === 'pass' || hardwareCheck === 'skipped');
+    const isHealthy = db === 'ok' && hardwareCheck === 'pass';
     const status: HealthCheckStatus = isHealthy ? 'ok' : 'degraded';
 
     const payload: HealthResponse = {
@@ -43,7 +47,9 @@ export function createHealthRoute(deps: HealthRouteDeps): Hono {
       activeNodes,
       maxNodes: deps.maxNodes,
       hardwareCheck,
-      ...(hwResult?.message ? { hardwareCheckMessage: hwResult.message } : {}),
+      ...(hwResult?.message
+        ? { hardwareCheckMessage: sanitizeHardwareCheckMessage(hwResult.message) }
+        : {}),
     };
 
     const httpStatus = db === 'error' || hardwareCheck === 'fail' ? 503 : 200;

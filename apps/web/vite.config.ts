@@ -18,6 +18,10 @@ export default defineConfig({
 				target: DEV_API_TARGET,
 				changeOrigin: false
 			},
+			'/v1': {
+				target: DEV_API_TARGET,
+				changeOrigin: false
+			},
 			'/health': {
 				target: DEV_API_TARGET,
 				changeOrigin: false

@@ -2,10 +2,17 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_PAID_PERIOD_DAYS,
+  DEFAULT_SHARED_POOL_POLL_INTERVAL_MS,
+  DEFAULT_SHARED_POOL_SIZE,
   DEFAULT_SUSPENDED_GRACE_DAYS,
   MAX_CONCURRENT_NODES,
 } from '@noid-cloud/shared';
-import { LOCAL_TEST_DEFAULT_KEY_HEX, loadConfig, parseAllowedOrigins } from './config.js';
+import {
+  LOCAL_TEST_DEFAULT_KEY_HEX,
+  loadConfig,
+  parseAllowedOrigins,
+  parseSharedPoolUrls,
+} from './config.js';
 
 const VALID_HEX_KEY = 'ab'.repeat(32);
 const BASE_SUPABASE_ENV: NodeJS.ProcessEnv = {
@@ -32,6 +39,33 @@ describe('parseAllowedOrigins', () => {
 
   it('supports wildcard origin *', () => {
     expect(parseAllowedOrigins('*')).toEqual(['*']);
+  });
+});
+
+describe('parseSharedPoolUrls', () => {
+  it('returns an empty array when undefined or empty', () => {
+    expect(parseSharedPoolUrls(undefined)).toEqual([]);
+    expect(parseSharedPoolUrls('')).toEqual([]);
+    expect(parseSharedPoolUrls('   ,  , ')).toEqual([]);
+  });
+
+  it('trims entries, accepts http/https, and strips trailing slashes', () => {
+    expect(
+      parseSharedPoolUrls(' http://10.0.0.2:9602/ , https://rpc.example.com/v1/// '),
+    ).toEqual(['http://10.0.0.2:9602', 'https://rpc.example.com/v1']);
+  });
+
+  it('rejects malformed, non-HTTP(S), credentialed, query, hash, and whitespace URLs', () => {
+    expect(() => parseSharedPoolUrls('not-a-url')).toThrow(/SHARED_POOL_URLS/);
+    expect(() => parseSharedPoolUrls('ftp://rpc.example.com:9602')).toThrow(/http: or https:/);
+    expect(() => parseSharedPoolUrls('ws://rpc.example.com:9602')).toThrow(/http: or https:/);
+    expect(() => parseSharedPoolUrls('https://user:pass@rpc.example.com')).toThrow(/credentials/);
+    expect(() => parseSharedPoolUrls('https://user@rpc.example.com')).toThrow(/credentials/);
+    expect(() => parseSharedPoolUrls('https://rpc.example.com?token=1')).toThrow(/query/);
+    expect(() => parseSharedPoolUrls('https://rpc.example.com?')).toThrow(/query/);
+    expect(() => parseSharedPoolUrls('https://rpc.example.com#frag')).toThrow(/hash/);
+    expect(() => parseSharedPoolUrls('https://rpc.example.com#')).toThrow(/hash/);
+    expect(() => parseSharedPoolUrls('https://rpc.example.com/a b')).toThrow(/whitespace/);
   });
 });
 
@@ -91,11 +125,8 @@ describe('loadConfig', () => {
       paidPeriodDays: DEFAULT_PAID_PERIOD_DAYS,
       dockerNetwork: 'noid-cloud-net',
       parano1dImage: 'noid-cloud/parano1d-node:local',
-      parano1dMockImage: 'noid-cloud/parano1d-node:mock',
-      parano1dMock: false,
       parano1dNetwork: 'mainnet',
       maxConcurrentNodes: MAX_CONCURRENT_NODES,
-      defaultNodeTtlHours: 24,
       nodeMemoryLimit: '2g',
       nodeCpuLimit: '1',
       adminApiKey: undefined,
@@ -108,6 +139,9 @@ describe('loadConfig', () => {
       rpcRateLimitPerMin: 120,
       apiNodesRateLimitPerMin: 30,
       apiCreateNodeRateLimitPerHour: 5,
+      sharedPoolSize: DEFAULT_SHARED_POOL_SIZE,
+      sharedPoolUrls: [],
+      sharedPoolPollIntervalMs: DEFAULT_SHARED_POOL_POLL_INTERVAL_MS,
     });
   });
 
@@ -121,11 +155,8 @@ describe('loadConfig', () => {
       PAID_PERIOD_DAYS: '60',
       DOCKER_NETWORK: 'custom-net',
       PARANO1D_IMAGE: 'custom/node:v2',
-      PARANO1D_MOCK_IMAGE: 'custom/mock:v2',
-      PARANO1D_MOCK: '1',
       PARANO1D_NETWORK: 'testnet',
       MAX_CONCURRENT_NODES: '12',
-      DEFAULT_NODE_TTL_HOURS: '48',
       NODE_MEMORY_LIMIT: '4g',
       NODE_CPU_LIMIT: '2',
       ADMIN_API_KEY: '  secret-key  ',
@@ -138,6 +169,9 @@ describe('loadConfig', () => {
       RPC_RATE_LIMIT_PER_MIN: '240',
       API_NODES_RATE_LIMIT_PER_MIN: '60',
       API_CREATE_NODE_RATE_LIMIT_PER_HOUR: '10',
+      SHARED_POOL_SIZE: '3',
+      SHARED_POOL_URLS: 'http://10.0.1.10:9602/, https://shared.example.com///',
+      SHARED_POOL_POLL_INTERVAL_MS: '5000',
     });
 
     expect(config).toEqual({
@@ -153,11 +187,8 @@ describe('loadConfig', () => {
       paidPeriodDays: 60,
       dockerNetwork: 'custom-net',
       parano1dImage: 'custom/node:v2',
-      parano1dMockImage: 'custom/mock:v2',
-      parano1dMock: true,
       parano1dNetwork: 'testnet',
       maxConcurrentNodes: 12,
-      defaultNodeTtlHours: 48,
       nodeMemoryLimit: '4g',
       nodeCpuLimit: '2',
       adminApiKey: 'secret-key',
@@ -170,6 +201,9 @@ describe('loadConfig', () => {
       rpcRateLimitPerMin: 240,
       apiNodesRateLimitPerMin: 60,
       apiCreateNodeRateLimitPerHour: 10,
+      sharedPoolSize: 3,
+      sharedPoolUrls: ['http://10.0.1.10:9602', 'https://shared.example.com'],
+      sharedPoolPollIntervalMs: 5_000,
     });
   });
 
@@ -208,7 +242,31 @@ describe('loadConfig', () => {
     expect(config.adminApiKey).toBeUndefined();
     expect(config.publicBaseUrl).toBeUndefined();
     expect(config.staticDir).toBeUndefined();
-    expect(config.parano1dMock).toBe(false);
+  });
+
+  it('rejects removed PARANO1D_MOCK truthy/invalid values and non-empty PARANO1D_MOCK_IMAGE', () => {
+    for (const value of ['1', 'true', 'TRUE', ' yes ', 'On', 'maybe']) {
+      expect(() => loadConfig({ AUTH_MODE: 'local-test', PARANO1D_MOCK: value })).toThrow(
+        /mock mode has been removed/i,
+      );
+    }
+    expect(() =>
+      loadConfig({ AUTH_MODE: 'local-test', PARANO1D_MOCK_IMAGE: 'noid-cloud/parano1d-node:mock' }),
+    ).toThrow(/PARANO1D_MOCK_IMAGE.*mock mode has been removed/i);
+
+    for (const value of [undefined, '', '   ', '0', 'false', 'FALSE', ' no ', 'off']) {
+      expect(() => loadConfig({ AUTH_MODE: 'local-test', PARANO1D_MOCK: value })).not.toThrow();
+    }
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', PARANO1D_MOCK_IMAGE: '   ' })).not.toThrow();
+  });
+
+  it('rejects ADMIN_API_KEY containing internal whitespace', () => {
+    expect(() =>
+      loadConfig({
+        AUTH_MODE: 'local-test',
+        ADMIN_API_KEY: 'invalid admin key',
+      }),
+    ).toThrow(/ADMIN_API_KEY must not contain whitespace/);
   });
 
   it('rejects invalid AUTH_MODE, integers, out-of-range values, and invalid booleans', () => {
@@ -216,12 +274,6 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ AUTH_MODE: 'local-test', PORT: '8080abc' })).toThrow(/PORT/);
     expect(() => loadConfig({ AUTH_MODE: 'local-test', PORT: '0' })).toThrow(/PORT/);
     expect(() => loadConfig({ AUTH_MODE: 'local-test', PORT: '70000' })).toThrow(/PORT/);
-    expect(() => loadConfig({ AUTH_MODE: 'local-test', DEFAULT_NODE_TTL_HOURS: '73' })).toThrow(
-      /DEFAULT_NODE_TTL_HOURS/,
-    );
-    expect(() => loadConfig({ AUTH_MODE: 'local-test', DEFAULT_NODE_TTL_HOURS: '0' })).toThrow(
-      /DEFAULT_NODE_TTL_HOURS/,
-    );
     expect(() => loadConfig({ AUTH_MODE: 'local-test', SUSPENDED_GRACE_DAYS: '0' })).toThrow(
       /SUSPENDED_GRACE_DAYS/,
     );
@@ -234,9 +286,6 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ AUTH_MODE: 'local-test', PAID_PERIOD_DAYS: '3651' })).toThrow(
       /PAID_PERIOD_DAYS/,
     );
-    expect(() => loadConfig({ AUTH_MODE: 'local-test', PARANO1D_MOCK: 'maybe' })).toThrow(
-      /PARANO1D_MOCK/,
-    );
     expect(() => loadConfig({ AUTH_MODE: 'local-test', TRUST_PROXY: 'maybe' })).toThrow(
       /TRUST_PROXY/,
     );
@@ -248,6 +297,28 @@ describe('loadConfig', () => {
     );
     expect(() => loadConfig({ AUTH_MODE: 'local-test', NODE_CPU_LIMIT: 'two' })).toThrow(
       /NODE_CPU_LIMIT/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', SHARED_POOL_SIZE: '17' })).toThrow(
+      /SHARED_POOL_SIZE/,
+    );
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', SHARED_POOL_SIZE: '-1' })).toThrow(
+      /SHARED_POOL_SIZE/,
+    );
+    expect(() =>
+      loadConfig({ AUTH_MODE: 'local-test', SHARED_POOL_POLL_INTERVAL_MS: '999' }),
+    ).toThrow(/SHARED_POOL_POLL_INTERVAL_MS/);
+    expect(() =>
+      loadConfig({ AUTH_MODE: 'local-test', SHARED_POOL_POLL_INTERVAL_MS: '120001' }),
+    ).toThrow(/SHARED_POOL_POLL_INTERVAL_MS/);
+    expect(() =>
+      loadConfig({ AUTH_MODE: 'local-test', SHARED_POOL_URLS: 'https://a:b@example.com' }),
+    ).toThrow(/SHARED_POOL_URLS/);
+    expect(loadConfig({ AUTH_MODE: 'local-test', SHARED_POOL_SIZE: '0' }).sharedPoolSize).toBe(0);
+    expect(
+      loadConfig({ AUTH_MODE: 'local-test', TRUSTED_PROXY_HOPS: '2' }).trustedProxyHops,
+    ).toBe(2);
+    expect(() => loadConfig({ AUTH_MODE: 'local-test', TRUSTED_PROXY_HOPS: '0' })).toThrow(
+      /TRUSTED_PROXY_HOPS/,
     );
   });
 });

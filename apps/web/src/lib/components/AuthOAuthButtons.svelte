@@ -14,22 +14,17 @@
 		onSelectProvider: (provider: 'google' | 'github') => void;
 	} = $props();
 
-	let oauthSupported = $derived(authMode === 'supabase');
-	let isDisabled = $derived(disabled || !oauthSupported || busyProvider !== null);
-	let disabledTitle = $derived(
-		authMode === 'local-test' ? 'OAuth requires Supabase Auth' : undefined
-	);
+	let isDisabled = $derived(disabled || busyProvider !== null);
 </script>
 
-<div class="space-y-2.5">
+{#if authMode === 'supabase'}
 	<div class="grid gap-2.5 sm:grid-cols-2">
 		<button
 			type="button"
 			data-testid="oauth-google-button"
 			disabled={isDisabled}
-			title={disabledTitle}
 			onclick={() => onSelectProvider('google')}
-			class="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm font-medium text-zinc-100 transition hover:border-zinc-500 hover:bg-zinc-900 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-950/60 disabled:text-zinc-500"
+			class="btn w-full rounded-[var(--radius)] border-[var(--border-strong)] bg-[#0c0c0e] px-3.5 py-2.5 text-[13px] text-[var(--text)] hover:border-[var(--text-subtle)] hover:bg-[var(--surface-hover)]"
 		>
 			{#if busyProvider === 'google'}
 				<Icon name="spinner" class="h-4 w-4" />
@@ -60,9 +55,8 @@
 			type="button"
 			data-testid="oauth-github-button"
 			disabled={isDisabled}
-			title={disabledTitle}
 			onclick={() => onSelectProvider('github')}
-			class="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm font-medium text-zinc-100 transition hover:border-zinc-500 hover:bg-zinc-900 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-950/60 disabled:text-zinc-500"
+			class="btn w-full rounded-[var(--radius)] border-[var(--border-strong)] bg-[#0c0c0e] px-3.5 py-2.5 text-[13px] text-[var(--text)] hover:border-[var(--text-subtle)] hover:bg-[var(--surface-hover)]"
 		>
 			{#if busyProvider === 'github'}
 				<Icon name="spinner" class="h-4 w-4" />
@@ -76,8 +70,4 @@
 			<span>Continue with GitHub</span>
 		</button>
 	</div>
-
-	{#if authMode === 'local-test'}
-		<p class="text-center text-xs text-zinc-500">OAuth requires Supabase Auth.</p>
-	{/if}
-</div>
+{/if}

@@ -3,15 +3,15 @@ import {
   API_NODES_RATE_LIMIT_PER_MIN,
   DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_DOCKER_NETWORK,
-  DEFAULT_NODE_TTL_HOURS,
   DEFAULT_PAID_PERIOD_DAYS,
+  DEFAULT_SHARED_POOL_POLL_INTERVAL_MS,
+  DEFAULT_SHARED_POOL_SIZE,
   DEFAULT_SUSPENDED_GRACE_DAYS,
   MAX_CONCURRENT_NODES,
   RPC_GATEWAY_PORT,
   RPC_RATE_LIMIT_PER_MIN,
   RPC_UPSTREAM_TIMEOUT_MS,
   isAuthMode,
-  validateTtlHours,
   type AuthMode,
 } from '@noid-cloud/shared';
 import {
@@ -41,23 +41,24 @@ export interface AppConfig {
   paidPeriodDays: number;
   dockerNetwork: string;
   parano1dImage: string;
-  parano1dMockImage: string;
-  parano1dMock: boolean;
   parano1dNetwork: string;
   nodeMemoryLimit: string;
   nodeCpuLimit: string;
   maxConcurrentNodes: number;
-  defaultNodeTtlHours: number;
   adminApiKey: string | undefined;
   allowedOrigins: readonly string[];
   publicBaseUrl: string | undefined;
   staticDir: string | undefined;
   trustProxy: boolean;
+  trustedProxyHops?: number;
   rpcGatewayPort: number;
   rpcUpstreamTimeoutMs: number;
   rpcRateLimitPerMin: number;
   apiNodesRateLimitPerMin: number;
   apiCreateNodeRateLimitPerHour: number;
+  sharedPoolSize: number;
+  sharedPoolUrls: readonly string[];
+  sharedPoolPollIntervalMs: number;
 }
 
 const INTEGER_RE = /^\d+$/;
@@ -154,9 +155,100 @@ export function parseAllowedOrigins(raw: string | undefined): readonly string[] 
 }
 
 /**
+ * Parses a comma-separated list of explicit shared-pool RPC node URLs.
+ * Trims whitespace, strips trailing slashes, and rejects non-HTTP(S) schemes,
+ * missing hostnames, embedded credentials, query strings, hash fragments, and whitespace.
+ */
+export function parseSharedPoolUrls(raw: string | undefined): readonly string[] {
+  if (raw === undefined) {
+    return [];
+  }
+  const trimmedRaw = raw.trim();
+  if (trimmedRaw.length === 0) {
+    return [];
+  }
+
+  const entries = trimmedRaw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
+  const urls: string[] = [];
+  for (const entry of entries) {
+    if (/\s/.test(entry)) {
+      throw new Error(`Invalid SHARED_POOL_URLS entry (contains whitespace): "${entry}"`);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error(`Invalid SHARED_POOL_URLS entry (malformed URL): "${entry}"`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(
+        `Invalid SHARED_POOL_URLS entry (protocol must be http: or https:): "${entry}"`,
+      );
+    }
+    if (parsed.hostname.length === 0) {
+      throw new Error(`Invalid SHARED_POOL_URLS entry (missing hostname): "${entry}"`);
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
+      throw new Error(
+        `Invalid SHARED_POOL_URLS entry (embedded credentials are not allowed): "${entry}"`,
+      );
+    }
+    if (parsed.search !== '' || entry.includes('?')) {
+      throw new Error(
+        `Invalid SHARED_POOL_URLS entry (query strings are not allowed): "${entry}"`,
+      );
+    }
+    if (parsed.hash !== '' || entry.includes('#')) {
+      throw new Error(
+        `Invalid SHARED_POOL_URLS entry (hash fragments are not allowed): "${entry}"`,
+      );
+    }
+    urls.push(entry.replace(/\/+$/, ''));
+  }
+
+  return urls;
+}
+
+function assertMockModeRemoved(env: NodeJS.ProcessEnv): void {
+  const rawMock = env.PARANO1D_MOCK;
+  if (rawMock !== undefined) {
+    const normalized = rawMock.trim().toLowerCase();
+    if (normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on') {
+      throw new Error(
+        `PARANO1D_MOCK="${rawMock}" is not supported: mock mode has been removed. Configure a real parano1d node image via PARANO1D_IMAGE (or SHARED_POOL_URLS).`,
+      );
+    }
+    if (
+      normalized !== '' &&
+      normalized !== '0' &&
+      normalized !== 'false' &&
+      normalized !== 'no' &&
+      normalized !== 'off'
+    ) {
+      throw new Error(
+        `Invalid PARANO1D_MOCK="${rawMock}": mock mode has been removed. Unset PARANO1D_MOCK (or set it to "0"/"false").`,
+      );
+    }
+  }
+
+  const rawMockImage = parseOptionalString(env.PARANO1D_MOCK_IMAGE);
+  if (rawMockImage !== undefined) {
+    throw new Error(
+      `PARANO1D_MOCK_IMAGE="${rawMockImage}" is not supported: mock mode has been removed. Configure a real parano1d node image via PARANO1D_IMAGE.`,
+    );
+  }
+}
+
+/**
  * Loads and validates typed control-plane configuration from environment variables.
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  assertMockModeRemoved(env);
+
   const rawAuthMode = parseOptionalString(env.AUTH_MODE) ?? 'supabase';
   if (!isAuthMode(rawAuthMode)) {
     throw new Error(`Invalid AUTH_MODE: "${rawAuthMode}" (expected "supabase" or "local-test")`);
@@ -196,16 +288,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     }
   }
 
-  const defaultNodeTtlHours = parseIntInRange(
-    'DEFAULT_NODE_TTL_HOURS',
-    env.DEFAULT_NODE_TTL_HOURS,
-    DEFAULT_NODE_TTL_HOURS,
-    1,
-    72,
-  );
-  const ttlValidation = validateTtlHours(defaultNodeTtlHours);
-  if (!ttlValidation.ok) {
-    throw new Error(`Invalid DEFAULT_NODE_TTL_HOURS: ${ttlValidation.error}`);
+  const adminApiKey = parseOptionalString(env.ADMIN_API_KEY);
+  if (adminApiKey !== undefined && /\s/.test(adminApiKey)) {
+    throw new Error(
+      'ADMIN_API_KEY must not contain whitespace (Bearer token authentication rejects whitespace)',
+    );
   }
 
   return {
@@ -233,11 +320,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ),
     dockerNetwork: parseStringWithDefault(env.DOCKER_NETWORK, DEFAULT_DOCKER_NETWORK),
     parano1dImage: parseStringWithDefault(env.PARANO1D_IMAGE, 'noid-cloud/parano1d-node:local'),
-    parano1dMockImage: parseStringWithDefault(
-      env.PARANO1D_MOCK_IMAGE,
-      'noid-cloud/parano1d-node:mock',
-    ),
-    parano1dMock: parseBoolean('PARANO1D_MOCK', env.PARANO1D_MOCK, false),
     parano1dNetwork: parseStringWithDefault(env.PARANO1D_NETWORK, 'mainnet'),
     nodeMemoryLimit: parseResourceLimit(
       'NODE_MEMORY_LIMIT',
@@ -256,12 +338,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       1,
       1000,
     ),
-    defaultNodeTtlHours: ttlValidation.ttlHours,
-    adminApiKey: parseOptionalString(env.ADMIN_API_KEY),
+    adminApiKey,
     allowedOrigins: parseAllowedOrigins(env.ALLOWED_ORIGINS),
     publicBaseUrl: parseOptionalUrl(env.PUBLIC_BASE_URL),
     staticDir: parseOptionalString(env.STATIC_DIR),
     trustProxy: parseBoolean('TRUST_PROXY', env.TRUST_PROXY, false),
+    ...(parseOptionalString(env.TRUSTED_PROXY_HOPS) !== undefined
+      ? {
+          trustedProxyHops: parseIntInRange(
+            'TRUSTED_PROXY_HOPS',
+            env.TRUSTED_PROXY_HOPS,
+            1,
+            1,
+            20,
+          ),
+        }
+      : {}),
     rpcGatewayPort: parseIntInRange('RPC_GATEWAY_PORT', env.RPC_GATEWAY_PORT, RPC_GATEWAY_PORT, 1, 65535),
     rpcUpstreamTimeoutMs: parseIntInRange(
       'RPC_UPSTREAM_TIMEOUT_MS',
@@ -290,6 +382,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       API_CREATE_NODE_RATE_LIMIT_PER_HOUR,
       1,
       100_000,
+    ),
+    sharedPoolSize: parseIntInRange(
+      'SHARED_POOL_SIZE',
+      env.SHARED_POOL_SIZE,
+      DEFAULT_SHARED_POOL_SIZE,
+      0,
+      16,
+    ),
+    sharedPoolUrls: parseSharedPoolUrls(env.SHARED_POOL_URLS),
+    sharedPoolPollIntervalMs: parseIntInRange(
+      'SHARED_POOL_POLL_INTERVAL_MS',
+      env.SHARED_POOL_POLL_INTERVAL_MS,
+      DEFAULT_SHARED_POOL_POLL_INTERVAL_MS,
+      1_000,
+      120_000,
     ),
   };
 }

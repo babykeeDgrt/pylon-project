@@ -31,6 +31,7 @@ interface NodeRow {
   token_hash: string;
   status: string;
   plan: string;
+  allowed_origins: string | null;
   paid_until: string;
   suspended_at: string | null;
   encrypted_meta: string | null;
@@ -47,10 +48,25 @@ interface BillingEventRow {
   created_at: string;
 }
 
-const NODE_COLUMNS = `id, user_id, container_id, volume_name, internal_host, rpc_port, token_hash, status, plan, paid_until, suspended_at, encrypted_meta, created_at, updated_at`;
+const NODE_COLUMNS = `id, user_id, container_id, volume_name, internal_host, rpc_port, token_hash, status, plan, allowed_origins, paid_until, suspended_at, encrypted_meta, created_at, updated_at`;
 
 const DEFAULT_BILLING_EVENTS_LIMIT = 50;
 const MAX_BILLING_EVENTS_LIMIT = 200;
+
+function parseAllowedOriginsJson(raw: string | null | undefined): string[] {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((entry): entry is string => typeof entry === 'string');
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
 
 function mapRowToNodeRecord(row: NodeRow): NodeRecord {
   if (!isNodeStatus(row.status)) {
@@ -69,6 +85,7 @@ function mapRowToNodeRecord(row: NodeRow): NodeRecord {
     tokenHash: row.token_hash,
     status: row.status,
     plan: row.plan,
+    allowedOrigins: parseAllowedOriginsJson(row.allowed_origins),
     paidUntil: row.paid_until,
     suspendedAt: row.suspended_at,
     encryptedMeta: row.encrypted_meta,
@@ -127,6 +144,7 @@ export class SqliteNodesRepository implements NodesStore {
     const containerId = input.containerId ?? null;
     const internalHost = input.internalHost ?? null;
     const rpcPort = input.rpcPort ?? RPC_GATEWAY_PORT;
+    const allowedOrigins = input.allowedOrigins ? [...input.allowedOrigins] : [];
     const suspendedAt = input.suspendedAt ?? null;
     const encryptedMeta =
       input.meta !== undefined && input.meta !== null ? this.cipher.encryptJson(input.meta) : null;
@@ -146,12 +164,13 @@ export class SqliteNodesRepository implements NodesStore {
             token_hash,
             status,
             plan,
+            allowed_origins,
             paid_until,
             suspended_at,
             encrypted_meta,
             created_at,
             updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.id,
@@ -163,6 +182,7 @@ export class SqliteNodesRepository implements NodesStore {
           input.tokenHash,
           status,
           plan,
+          JSON.stringify(allowedOrigins),
           input.paidUntil,
           suspendedAt,
           encryptedMeta,
@@ -186,6 +206,7 @@ export class SqliteNodesRepository implements NodesStore {
       tokenHash: input.tokenHash,
       status,
       plan,
+      allowedOrigins,
       paidUntil: input.paidUntil,
       suspendedAt,
       encryptedMeta,
@@ -357,6 +378,20 @@ export class SqliteNodesRepository implements NodesStore {
       )
       .run(tokenHash, new Date().toISOString(), id);
     return Number(result.changes) > 0;
+  }
+
+  async updateAllowedOrigins(nodeId: string, allowedOrigins: string[]): Promise<NodeRecord | null> {
+    const nextOrigins = [...allowedOrigins];
+    const result = this.db
+      .prepare(
+        `UPDATE nodes SET allowed_origins = ?, updated_at = ? WHERE id = ? AND status <> 'deleted'`,
+      )
+      .run(JSON.stringify(nextOrigins), new Date().toISOString(), nodeId);
+    if (Number(result.changes) === 0) {
+      return null;
+    }
+    const updated = await this.findById(nodeId);
+    return updated && updated.status !== 'deleted' ? updated : null;
   }
 
   async recordRpcMetric(

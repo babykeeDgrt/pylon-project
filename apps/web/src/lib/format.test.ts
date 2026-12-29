@@ -4,6 +4,7 @@ import {
 	RPC_PLAYGROUND_PRESETS,
 	buildApiUrl,
 	buildCurlSnippet,
+	buildSharedRpcCurlSnippet,
 	buildTypeScriptSnippet,
 	computeGraceDeletionDate,
 	extractBackupFilename,
@@ -11,11 +12,12 @@ import {
 	formatJsonLossless,
 	formatMicronoidAsNoid,
 	formatMicronoidRaw,
+	getSharedPoolStatusDisplay,
 	getStatusDisplay,
 	getSyncStateLabel,
-	isMockMode,
 	parseActiveNodeSession,
-	resolveAbsoluteRpcUrl
+	resolveAbsoluteRpcUrl,
+	sanitizeFilename
 } from './format';
 
 describe('buildCurlSnippet', () => {
@@ -92,6 +94,7 @@ describe('getStatusDisplay', () => {
 		expect(initializing.label).toBe('Dedicated · Active');
 		expect(initializing.tone).toBe('sky');
 		expect(initializing.description).toContain('initializing');
+		expect(initializing.description).toContain('~1–2 minutes');
 
 		const syncing = getStatusDisplay('active', false, 120, 3);
 		expect(syncing.label).toBe('Dedicated · Active');
@@ -177,29 +180,7 @@ describe('computeGraceDeletionDate & formatBillingEventType', () => {
 	});
 });
 
-describe('isMockMode & extractBackupFilename', () => {
-	it('detects mock mode from hardwareCheckMessage', () => {
-		expect(
-			isMockMode({
-				status: 'ok',
-				db: 'ok',
-				activeNodes: 0,
-				maxNodes: 5,
-				hardwareCheck: 'skipped',
-				hardwareCheckMessage: 'Mock mode enabled'
-			})
-		).toBe(true);
-		expect(
-			isMockMode({
-				status: 'ok',
-				db: 'ok',
-				activeNodes: 0,
-				maxNodes: 5,
-				hardwareCheck: 'pass'
-			})
-		).toBe(false);
-	});
-
+describe('extractBackupFilename', () => {
 	it('extracts and sanitizes Content-Disposition filenames', () => {
 		expect(
 			extractBackupFilename(
@@ -209,6 +190,15 @@ describe('isMockMode & extractBackupFilename', () => {
 			)
 		).toBe('noid-backup-123.tar.gz');
 		expect(extractBackupFilename(null, 'node/1', true)).toBe('noid-node-node1-with-wallet.tar.gz');
+	});
+
+	it('hardens sanitizeFilename against quotes, path separators, traversal dots, and leading dots', () => {
+		expect(sanitizeFilename('..secret/..\\file"name\r\n\0.tar.gz')).toBe('secretfilename.tar.gz');
+		expect(sanitizeFilename('.hidden.tar.gz')).toBe('hidden.tar.gz');
+		expect(sanitizeFilename('...')).toBe('');
+		expect(extractBackupFilename('attachment; filename="..///"', 'node-9', false)).toBe(
+			'noid-node-node-9.tar.gz'
+		);
 	});
 });
 
@@ -266,6 +256,27 @@ describe('buildTypeScriptSnippet & RPC_PLAYGROUND_PRESETS', () => {
 		const parsedBatch = JSON.parse(batchPreset!.payload) as unknown[];
 		expect(Array.isArray(parsedBatch)).toBe(true);
 		expect(parsedBatch).toHaveLength(2);
+
+		const preparePreset = RPC_PLAYGROUND_PRESETS.find((p) => p.id === 'prepareNativeIntent');
+		const parsedPrepare = JSON.parse(preparePreset!.payload) as {
+			method: string;
+			params: unknown[];
+		};
+		expect(parsedPrepare.method).toBe('paranoid_prepareNativeIntent');
+		expect(parsedPrepare.params).toHaveLength(3);
+		expect(parsedPrepare.params[0]).toBe('o1...');
+		expect(parsedPrepare.params[2]).toBeNull();
+		const nativeRequest = parsedPrepare.params[1] as Record<string, unknown>;
+		expect(Object.keys(nativeRequest)).toEqual(['action', 'asset_id', 'units', 'recipient']);
+		expect(nativeRequest).toEqual({
+			action: 'transfer_token',
+			asset_id: '<64-hex>',
+			units: '<base-unit-string>',
+			recipient: 'o1...'
+		});
+		expect(preparePreset!.description).toContain(
+			'[owner, canonicalNativeRequest, expectedParentHash | null]'
+		);
 	});
 });
 
@@ -278,5 +289,108 @@ describe('formatJsonLossless', () => {
 		expect(formatted).toContain('"nested": {}');
 		expect(formatted).toContain('"list": []');
 		expect(formatJsonLossless('not valid json')).toBe('not valid json');
+	});
+
+	it('preserves escaped strings and exact u64 digits on large (~300 KiB) payloads', () => {
+		const items = Array.from({ length: 6000 }, (_, i) =>
+			`{"i":${i},"bal":18446744073709551615,"s":"a:b,c}d\\"e"}`
+		);
+		const raw = `{"jsonrpc":"2.0","id":1,"result":[${items.join(',')}]}`;
+		expect(raw.length).toBeGreaterThan(256 * 1024);
+
+		const formatted = formatJsonLossless(raw);
+		expect(() => JSON.parse(formatted)).not.toThrow();
+		expect(formatted).toContain('"bal": 18446744073709551615');
+		expect(formatted).not.toContain('18446744073709552000');
+		expect(formatted).toContain('"s": "a:b,c}d\\"e"');
+		expect(formatted).toContain('\n    {\n      "i": 5999,');
+	});
+});
+
+describe('getSharedPoolStatusDisplay & buildSharedRpcCurlSnippet', () => {
+	it('formats all shared pool status states with and without highestTip', () => {
+		expect(getSharedPoolStatusDisplay(null)).toEqual({
+			label: 'Checking pool…',
+			tone: 'zinc',
+			icon: 'pulse'
+		});
+
+		expect(
+			getSharedPoolStatusDisplay({
+				status: 'healthy',
+				healthyNodes: 2,
+				totalNodes: 2,
+				highestTip: 12345,
+				lastPolledAt: '2026-12-26T17:00:00.000Z'
+			})
+		).toEqual({
+			label: `Healthy · 2/2 nodes · Tip #${(12345).toLocaleString()}`,
+			tone: 'emerald',
+			icon: 'check'
+		});
+
+		expect(
+			getSharedPoolStatusDisplay({
+				status: 'healthy',
+				healthyNodes: 1,
+				totalNodes: 1,
+				highestTip: null,
+				lastPolledAt: null
+			})
+		).toEqual({
+			label: 'Healthy · 1/1 nodes',
+			tone: 'emerald',
+			icon: 'check'
+		});
+
+		expect(
+			getSharedPoolStatusDisplay({
+				status: 'degraded',
+				healthyNodes: 1,
+				totalNodes: 3,
+				highestTip: 99,
+				lastPolledAt: null
+			})
+		).toEqual({
+			label: 'Degraded · 1/3 nodes · Tip #99',
+			tone: 'amber',
+			icon: 'warning'
+		});
+
+		expect(
+			getSharedPoolStatusDisplay({
+				status: 'syncing',
+				healthyNodes: 0,
+				totalNodes: 2,
+				highestTip: 42,
+				lastPolledAt: null
+			})
+		).toEqual({
+			label: 'Syncing · 0/2 nodes · Tip #42',
+			tone: 'sky',
+			icon: 'pulse'
+		});
+
+		expect(
+			getSharedPoolStatusDisplay({
+				status: 'unavailable',
+				healthyNodes: 0,
+				totalNodes: 2,
+				highestTip: null,
+				lastPolledAt: null
+			})
+		).toEqual({
+			label: 'Unavailable · 0/2 nodes',
+			tone: 'rose',
+			icon: 'stop'
+		});
+	});
+
+	it('builds a POSIX-safe curl command for /v1/rpc calling paranoid_getContractProtocol', () => {
+		const cmd = buildSharedRpcCurlSnippet("https://noid.example.com/v1/rpc", "pyl_sk_abc'def");
+		expect(cmd).toContain("curl -sS -X POST 'https://noid.example.com/v1/rpc'");
+		expect(cmd).toContain("'Authorization: Bearer pyl_sk_abc'\\''def'");
+		expect(cmd).toContain("-H 'Content-Type: application/json'");
+		expect(cmd).toContain('{"jsonrpc":"2.0","id":1,"method":"paranoid_getContractProtocol","params":[]}');
 	});
 });

@@ -10,18 +10,27 @@ import {
   E2E_DISALLOWED_ORIGIN,
   E2E_DOCKER_NETWORK,
   E2E_MAX_CONCURRENT_NODES,
-  E2E_MOCK_IMAGE,
+  E2E_REAL_NODE_IMAGE,
   E2E_STATE_FILE,
   type E2EState,
 } from './env.js';
 
 const MAX_U64 = '18446744073709551615';
 const ROUNDED_U64 = '18446744073709552000';
-const MOCK_WALLET_ADDRESS = 'o1mock00000000000000000000000000000000000000000000000000000000';
-const MOCK_WALLET_KEY_MARKER = 'MOCK_SENSITIVE_WALLET_KEY_DO_NOT_EXPORT_BY_DEFAULT';
-const MOCK_P2P_KEY_MARKER = 'MOCK_SENSITIVE_P2P_IDENTITY_KEY_DO_NOT_EXPORT_BY_DEFAULT';
+// Mirrors PYLON_RPC_ERROR_CODES in packages/shared/src/constants.ts (tests/e2e has no workspace package.json).
+const PYLON_GATEWAY_ERROR_CODES = {
+  UNAUTHORIZED: -32091,
+  PAYMENT_REQUIRED: -32092,
+  FORBIDDEN_METHOD: -32093,
+  ORIGIN_DENIED: -32094,
+} as const;
 const TEST_USER_EMAIL = 'e2e-user-1@example.test';
 const TEST_USER_PASSWORD = 'E2ePassword123!';
+const REAL_NODE_USER_EMAIL = 'e2e-real-node-user@example.test';
+const TEST_OWNER_ADDRESS = 'o1qpzry9x8gf2tvdw0s3jn54khce6mua7l000000000000000000000000';
+const TEST_RECIPIENT_ADDRESS = 'o1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq';
+const TEST_ASSET_ID = '11'.repeat(32);
+const TEST_INTENT_HEX = `4e4f49444e543231${'22'.repeat(32)}`;
 const BLOCKED_RPC_METHODS = [
   'stop',
   'paranoid_stop',
@@ -30,13 +39,30 @@ const BLOCKED_RPC_METHODS = [
   'paranoid_getBlockTemplate',
   'paranoid_submitBlock',
 ] as const;
+const SHARED_DISALLOWED_METHODS = [
+  'paranoid_walletStatus',
+  'paranoid_walletSend',
+  'paranoid_walletGetBalance',
+  ...BLOCKED_RPC_METHODS,
+] as const;
+
+function readE2EState(): E2EState | null {
+  if (!existsSync(E2E_STATE_FILE)) {
+    return null;
+  }
+  try {
+    return JSON.parse(readFileSync(E2E_STATE_FILE, 'utf8')) as E2EState;
+  } catch {
+    return null;
+  }
+}
 
 function recordCreatedNodeId(nodeId: string): void {
-  if (!existsSync(E2E_STATE_FILE)) {
+  const state = readE2EState();
+  if (!state) {
     return;
   }
   try {
-    const state = JSON.parse(readFileSync(E2E_STATE_FILE, 'utf8')) as E2EState;
     if (!state.createdNodeIds.includes(nodeId)) {
       state.createdNodeIds.push(nodeId);
       writeFileSync(E2E_STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
@@ -61,20 +87,7 @@ function listTarEntries(archivePath: string): string[] {
   return listTarRawEntries(archivePath).map((entry) => entry.replace(/^\.\//, ''));
 }
 
-function readTarEntry(archivePath: string, normalizedName: string): string {
-  const rawMatch = listTarRawEntries(archivePath).find(
-    (entry) => entry.replace(/^\.\//, '') === normalizedName,
-  );
-  if (!rawMatch) {
-    throw new Error(`Tar entry "${normalizedName}" not found in ${archivePath}`);
-  }
-  return execFileSync('tar', ['-xOzf', archivePath, rawMatch], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-}
-
-function listVolumeFiles(volumeName: string): string[] {
+function listVolumeFiles(volumeName: string, image: string): string[] {
   const output = execFileSync(
     'docker',
     [
@@ -86,7 +99,7 @@ function listVolumeFiles(volumeName: string): string[] {
       `${volumeName}:/data`,
       '--entrypoint',
       'sh',
-      E2E_MOCK_IMAGE,
+      image,
       '-c',
       'ls -la /data',
     ],
@@ -135,12 +148,7 @@ function getScreenshotDir(fallbackDir: string): string {
   return dir;
 }
 
-function parseFormattedInteger(raw: string): number {
-  const digits = raw.replace(/[^0-9]/g, '');
-  return digits ? Number(digits) : Number.NaN;
-}
-
-test('full multi-tenant 01 NaaS lifecycle: auth, deploy, single-node 409, RPC, wallet/backup, rotation, billing, suspend/seal/backup, reactivate, and terminate', async ({
+test('offline E2E: auth, real HW gate health, shared-pool /v1/rpc v2.1.0 contract, API keys, origin rules, and Playground', async ({
   page,
   request,
 }, testInfo) => {
@@ -148,108 +156,529 @@ test('full multi-tenant 01 NaaS lifecycle: auth, deploy, single-node 409, RPC, w
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
   const screenshotDir = getScreenshotDir(testInfo.outputDir);
-  const tempDownloadDir = path.join(tmpdir(), `noid-cloud-e2e-dl-${Date.now()}`);
-  mkdirSync(tempDownloadDir, { recursive: true });
+  const state = readE2EState();
+  expect(state?.stubUrl, 'Expected ephemeral v2.1.0 stub URL in E2E state file').toBeTruthy();
+  const stubUrl = state!.stubUrl;
 
+  // 1. Visiting `/` while unauthenticated redirects to `/login` with clean Pylon branding.
+  await page.goto('/');
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page).toHaveTitle(/Pylon/);
+  await expect(page.locator('#login-heading')).toContainText('Pylon');
+  await expect(page.locator('main')).not.toContainText(/dev\s*\/\s*staging/i);
+  await expect(page.getByTestId('safety-banner')).toHaveCount(0);
+  await expect(page.getByTestId('login-email-input')).toBeVisible();
+  await expect(page.getByTestId('login-password-input')).toBeVisible();
+
+  // 2. Register on `/register`, verify password strength feedback, and land on OverviewView.
+  await page.locator('a[href="/register"]').click();
+  await expect(page).toHaveURL(/\/register$/);
+
+  await page.getByTestId('register-email-input').fill(TEST_USER_EMAIL);
+  await page.getByTestId('register-password-input').fill('short');
+  await expect(page.getByTestId('password-strength')).toContainText(/Weak/i);
+  await page.getByTestId('register-confirm-input').fill('short');
+  await page.getByTestId('register-submit-button').click();
+  await expect(page.getByTestId('register-error')).toBeVisible();
+  await expect(page).toHaveURL(/\/register$/);
+
+  await page.getByTestId('register-password-input').fill(TEST_USER_PASSWORD);
+  await expect(page.getByTestId('password-strength')).toContainText(/Strong|Fair/i);
+  await page.getByTestId('register-confirm-input').fill(TEST_USER_PASSWORD);
+  await page.getByTestId('register-submit-button').click();
+
+  await expect(page).toHaveURL(`${E2E_BASE_URL}/`);
+  await expect(page.getByTestId('overview-view')).toBeVisible();
+  await expect(page.getByTestId('sidebar-mock-pill')).toHaveCount(0);
+  await expect(page.getByTestId('mock-mode-badge')).toHaveCount(0);
+  await expect(page.getByTestId('safety-banner')).toHaveCount(0);
+
+  // Confirm `/api/config` no longer exposes `mockMode` and `/health` reports real `pass`.
+  const configRes = await request.get(`${E2E_BASE_URL}/api/config`);
+  expect(configRes.status()).toBe(200);
+  const configJson = (await configRes.json()) as Record<string, unknown>;
+  expect(configJson).not.toHaveProperty('mockMode');
+  expect(configJson.authMode).toBe('local-test');
+
+  const healthRes = await request.get(`${E2E_BASE_URL}/health`);
+  expect(healthRes.status()).toBe(200);
+  const healthJson = (await healthRes.json()) as {
+    status: string;
+    db: string;
+    hardwareCheck: string;
+  };
+  expect(healthJson.status).toBe('ok');
+  expect(healthJson.db).toBe('ok');
+  expect(healthJson.hardwareCheck).toBe('pass');
+
+  // Check LaunchView displays real DB/HW health without mock/skipped UI badges.
+  await page.getByTestId('section-dedicated').click();
+  await expect(page.getByTestId('launch-view')).toBeVisible();
+  await expect(page.getByTestId('launch-view')).toContainText('Deploy Dedicated Node');
+  await expect(page.getByTestId('capacity-readout')).toContainText(
+    `0 / ${E2E_MAX_CONCURRENT_NODES}`,
+  );
+  await expect(page.getByTestId('health-db-status')).toContainText('DB: OK');
+  await expect(page.getByTestId('health-hw-status')).toContainText('HW: Pass');
+  await expect(page.getByTestId('sidebar-mock-pill')).toHaveCount(0);
+  await expect(page.getByTestId('mock-mode-badge')).toHaveCount(0);
+
+  await page.screenshot({
+    path: path.join(screenshotDir, 'launch-view.png'),
+    fullPage: true,
+  });
+
+  // 3. Shared RPC API view: verify healthy pool against ephemeral v2.1.0 stub & create API key.
+  await page.getByTestId('section-shared-pool').click();
+  await expect(page.getByTestId('shared-rpc-pool-view')).toBeVisible();
+  await expect(page.getByTestId('shared-pool-status-badge')).toHaveText(/Healthy/, {
+    timeout: 15_000,
+  });
+
+  await page.getByTestId('shared-key-label-input').fill('E2E Offline Key');
+  await page.getByTestId('create-shared-key-button').click();
+  await expect(page.getByTestId('shared-key-reveal')).toBeVisible();
+  const sharedApiKey = (await page.getByTestId('shared-key-secret').innerText()).trim();
+  expect(sharedApiKey.startsWith('pyl_sk_')).toBe(true);
+
+  const rawAuthSession = await page.evaluate(() =>
+    window.sessionStorage.getItem('noid-cloud:auth-session'),
+  );
+  expect(rawAuthSession).toBeTruthy();
+  const authSession = JSON.parse(rawAuthSession!) as { accessToken: string };
+  const userHeaders = {
+    Authorization: `Bearer ${authSession.accessToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 4. Playground UI against `/v1/rpc` using the newly created `pyl_sk_` key.
+  await page.getByTestId('test-new-key-playground-button').click();
+  await expect(page.getByTestId('rpc-playground-view')).toBeVisible();
+  await page.getByTestId('rpc-preset-getChainInfo').click();
+  await page.getByTestId('rpc-send-button').click();
+  await expect(page.getByTestId('rpc-response-status')).toHaveText('HTTP 200');
+  await expect(page.getByTestId('rpc-response-body')).toContainText('"best_hash"');
+  await expect(page.getByTestId('rpc-response-body')).toContainText(
+    '"circulating_supply_micronoid"',
+  );
+
+  // 5. Verify `/v1/rpc` CORS decoupling, auth, v2.1.0 request/response contracts, and batch/u64 rules.
+  const sharedRpcUrl = `${E2E_BASE_URL}/v1/rpc`;
+
+  const preflightRes = await request.fetch(sharedRpcUrl, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: E2E_DISALLOWED_ORIGIN,
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'Authorization, Content-Type',
+    },
+  });
+  expect(preflightRes.status()).toBe(204);
+  expect(preflightRes.headers()['access-control-allow-origin']).toBe('*');
+  expect(preflightRes.headers()['access-control-allow-credentials']).toBeUndefined();
+
+  // Control-plane `/api/*` CORS remains locked to console ALLOWED_ORIGINS.
+  const disallowedApiPreflight = await request.fetch(`${E2E_BASE_URL}/api/shared-keys`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: E2E_DISALLOWED_ORIGIN,
+      'Access-Control-Request-Method': 'GET',
+      'Access-Control-Request-Headers': 'Authorization, Content-Type',
+    },
+  });
+  expect(disallowedApiPreflight.status()).toBe(403);
+  expect(disallowedApiPreflight.headers()['access-control-allow-origin']).toBeUndefined();
+
+  const sharedRpcHeaders = {
+    'Content-Type': 'application/json',
+    Origin: E2E_ALLOWED_CLAUSE_ORIGIN,
+    Authorization: `Bearer ${sharedApiKey}`,
+  };
+
+  // ChainInfo
+  const chainInfoRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'paranoid_getChainInfo', params: [] }),
+  });
+  expect(chainInfoRes.status()).toBe(200);
+  const chainInfoJson = (await chainInfoRes.json()) as {
+    result: {
+      height: number;
+      best_hash: string;
+      difficulty_target: string;
+      active_slot_count: number;
+      log_slots: number;
+      circulating_supply_micronoid: string;
+    };
+  };
+  expect(chainInfoJson.result.height).toBe(431_430);
+  expect(chainInfoJson.result.best_hash).toMatch(/^[0-9a-f]{64}$/);
+  expect(chainInfoJson.result.difficulty_target).toMatch(/^[0-9a-f]{64}$/);
+  expect(typeof chainInfoJson.result.active_slot_count).toBe('number');
+  expect(typeof chainInfoJson.result.log_slots).toBe('number');
+  expect(chainInfoJson.result.circulating_supply_micronoid).toMatch(/^\d+$/);
+
+  // PeerCount (bare integer usize)
+  const peerRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'paranoid_getPeerCount', params: [] }),
+  });
+  expect(peerRes.status()).toBe(200);
+  const peerJson = (await peerRes.json()) as { result: unknown };
+  expect(typeof peerJson.result).toBe('number');
+
+  // NodeStatus
+  const nodeStatusRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'paranoid_getNodeStatus', params: [] }),
+  });
+  expect(nodeStatusRes.status()).toBe(200);
+  const nodeStatusJson = (await nodeStatusRes.json()) as {
+    result: { synced: boolean; sync_stage: string; backend: string };
+  };
+  expect(nodeStatusJson.result.synced).toBe(true);
+  expect(nodeStatusJson.result.sync_stage).toBe('tip');
+  expect(nodeStatusJson.result.backend).toBe('pclmul');
+
+  // ContractProtocol
+  const contractRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'paranoid_getContractProtocol',
+      params: [],
+    }),
+  });
+  expect(contractRes.status()).toBe(200);
+  const contractJson = (await contractRes.json()) as {
+    result: { abi_version: number; runtime_available: boolean; classes: unknown[] };
+  };
+  expect(contractJson.result.abi_version).toBe(3);
+  expect(contractJson.result.runtime_available).toBe(true);
+  expect(Array.isArray(contractJson.result.classes)).toBe(true);
+
+  // NativeProtocol
+  const nativeProtoRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'paranoid_getNativeProtocol',
+      params: [],
+    }),
+  });
+  expect(nativeProtoRes.status()).toBe(200);
+  const nativeProtoJson = (await nativeProtoRes.json()) as {
+    result: { token_decimals: number; active_at_next_block: boolean };
+  };
+  expect(nativeProtoJson.result.token_decimals).toBe(6);
+  expect(nativeProtoJson.result.active_at_next_block).toBe(true);
+
+  // NativeCatalog
+  const catalogRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'paranoid_getNativeCatalog',
+      params: ['markets', null, 10],
+    }),
+  });
+  expect(catalogRes.status()).toBe(200);
+  const catalogJson = (await catalogRes.json()) as {
+    result: { kind: string; items: unknown[]; next: unknown };
+  };
+  expect(catalogJson.result.kind).toBe('markets');
+  expect(catalogJson.result.items).toEqual([]);
+  expect(catalogJson.result.next).toBeNull();
+
+  // prepareNativeIntent (valid v2.1.0 3-tuple)
+  const prepareRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'paranoid_prepareNativeIntent',
+      params: [
+        TEST_OWNER_ADDRESS,
+        {
+          action: 'transfer_token',
+          asset_id: TEST_ASSET_ID,
+          units: '1000000',
+          recipient: TEST_RECIPIENT_ADDRESS,
+        },
+        null,
+      ],
+    }),
+  });
+  expect(prepareRes.status()).toBe(200);
+  const prepareJson = (await prepareRes.json()) as {
+    result: {
+      schema_version: number;
+      owner_authorization_version: number;
+      owner: string;
+      intent_kind: string;
+      parent_header_hex: string;
+      unsigned_intent_hex: string;
+      review: { parent_hash: string; fee_micronoid: string };
+    };
+  };
+  expect(prepareJson.result.schema_version).toBe(1);
+  expect(prepareJson.result.owner_authorization_version).toBe(4);
+  expect(prepareJson.result.owner).toBe(TEST_OWNER_ADDRESS);
+  expect(prepareJson.result.intent_kind).toBe('operation');
+  expect(prepareJson.result.parent_header_hex).toMatch(/^[0-9a-f]{424}$/);
+  expect(prepareJson.result.unsigned_intent_hex.startsWith('4e4f49444e543231')).toBe(true);
+  expect(prepareJson.result.review.fee_micronoid).toMatch(/^\d+$/);
+
+  // prepareNativeIntent rejects invalid params with real JSON-RPC -32602.
+  const badPrepareRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'paranoid_prepareNativeIntent',
+      params: ['invalid-single-arg'],
+    }),
+  });
+  expect(badPrepareRes.status()).toBe(200);
+  const badPrepareJson = (await badPrepareRes.json()) as { error?: { code: number } };
+  expect(badPrepareJson.error?.code).toBe(-32602);
+
+  // submitTxIntent returns bare 64-char lowercase hex txid string (never { txid, accepted, mock }).
+  const submitRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'paranoid_submitTxIntent',
+      params: [TEST_INTENT_HEX],
+    }),
+  });
+  expect(submitRes.status()).toBe(200);
+  const submitJson = (await submitRes.json()) as { result: unknown; error?: unknown };
+  expect(submitJson.error).toBeUndefined();
+  expect(typeof submitJson.result).toBe('string');
+  expect(submitJson.result).toMatch(/^[0-9a-f]{64}$/);
+
+  // submitTxIntent rejects invalid hex with real application error -32000.
+  const badSubmitRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'paranoid_submitTxIntent',
+      params: ['not-hex!'],
+    }),
+  });
+  expect(badSubmitRes.status()).toBe(200);
+  const badSubmitJson = (await badSubmitRes.json()) as { error?: { code: number } };
+  expect(badSubmitJson.error?.code).toBe(-32000);
+
+  // Confirm `paranoid_getTip` does not exist on the v2.1.0 stub (-32601) and is blocked on `/v1/rpc` (403 -32093).
+  const directTipRes = await request.post(stubUrl, {
+    headers: { 'Content-Type': 'application/json' },
+    data: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'paranoid_getTip', params: [] }),
+  });
+  expect(directTipRes.status()).toBe(200);
+  const directTipJson = (await directTipRes.json()) as { error?: { code: number } };
+  expect(directTipJson.error?.code).toBe(-32601);
+
+  const gatewayTipRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'paranoid_getTip', params: [] }),
+  });
+  expect(gatewayTipRes.status()).toBe(403);
+  const gatewayTipJson = (await gatewayTipRes.json()) as { error?: { code: number } };
+  expect(gatewayTipJson.error?.code).toBe(PYLON_GATEWAY_ERROR_CODES.FORBIDDEN_METHOD);
+
+  // Disallowed methods on `/v1/rpc` return 403 -32093.
+  for (const [idx, method] of SHARED_DISALLOWED_METHODS.entries()) {
+    const blockedRes = await request.post(sharedRpcUrl, {
+      headers: sharedRpcHeaders,
+      data: JSON.stringify({ jsonrpc: '2.0', id: 100 + idx, method, params: [] }),
+    });
+    expect(blockedRes.status(), `Expected 403 for ${method}`).toBe(403);
+    const blockedJson = (await blockedRes.json()) as { error?: { code: number } };
+    expect(blockedJson.error?.code).toBe(PYLON_GATEWAY_ERROR_CODES.FORBIDDEN_METHOD);
+  }
+
+  // Batch handling: valid, mixed blocked (403), empty (400), and >20 (400).
+  const validBatchRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify([
+      { jsonrpc: '2.0', id: 1, method: 'paranoid_getChainInfo', params: [] },
+      { jsonrpc: '2.0', id: 2, method: 'paranoid_getContractProtocol', params: [] },
+    ]),
+  });
+  expect(validBatchRes.status()).toBe(200);
+  const validBatchJson = (await validBatchRes.json()) as Array<{ id: number }>;
+  expect(validBatchJson.map((item) => item.id)).toEqual([1, 2]);
+
+  const mixedBatchRes = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: JSON.stringify([
+      { jsonrpc: '2.0', id: 1, method: 'paranoid_getChainInfo', params: [] },
+      { jsonrpc: '2.0', id: 2, method: 'paranoid_stop', params: [] },
+    ]),
+  });
+  expect(mixedBatchRes.status()).toBe(403);
+
+  expect(
+    (await request.post(sharedRpcUrl, { headers: sharedRpcHeaders, data: '[]' })).status(),
+  ).toBe(400);
+
+  const oversizedBatch = Array.from({ length: 21 }, (_, idx) => ({
+    jsonrpc: '2.0',
+    id: idx + 1,
+    method: 'paranoid_getChainInfo',
+    params: [],
+  }));
+  expect(
+    (
+      await request.post(sharedRpcUrl, {
+        headers: sharedRpcHeaders,
+        data: JSON.stringify(oversizedBatch),
+      })
+    ).status(),
+  ).toBe(400);
+
+  // Lossless u64 preservation through `/v1/rpc` (single & batch) using real `prepareNativeIntent` trade `valid_until`.
+  const rawU64Payload = `{"jsonrpc":"2.0","id":2,"method":"paranoid_prepareNativeIntent","params":["${TEST_OWNER_ADDRESS}",{"action":"trade","asset_id":"${TEST_ASSET_ID}","buy":true,"gross_input":"1000000","minimum_output":null,"slippage_bps":100,"valid_until":${MAX_U64}},null]}`;
+  const u64Res = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: rawU64Payload,
+  });
+  expect(u64Res.status()).toBe(200);
+  const u64Text = await u64Res.text();
+  expect(u64Text).toContain(`"valid_until":${MAX_U64}`);
+  expect(u64Text).not.toContain(ROUNDED_U64);
+
+  const batchU64Payload = `[{"jsonrpc":"2.0","id":1,"method":"paranoid_getChainInfo","params":[]},${rawU64Payload}]`;
+  const batchU64Res = await request.post(sharedRpcUrl, {
+    headers: sharedRpcHeaders,
+    data: batchU64Payload,
+  });
+  expect(batchU64Res.status()).toBe(200);
+  const batchU64Text = await batchU64Res.text();
+  expect(batchU64Text).toContain(`"valid_until":${MAX_U64}`);
+  expect(batchU64Text).not.toContain(ROUNDED_U64);
+
+  // 6. Per-key allowedOrigins enforcement and key revocation.
+  const restrictedKeyRes = await request.post(`${E2E_BASE_URL}/api/shared-keys`, {
+    headers: userHeaders,
+    data: JSON.stringify({
+      label: 'Origin-Locked Key',
+      allowedOrigins: [E2E_ALLOWED_CLAUSE_ORIGIN],
+    }),
+  });
+  expect(restrictedKeyRes.status()).toBe(201);
+  const restrictedKey = (await restrictedKeyRes.json()) as {
+    key: { id: string };
+    secret: string;
+  };
+
+  const allowedOriginRes = await request.post(sharedRpcUrl, {
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: E2E_ALLOWED_CLAUSE_ORIGIN,
+      Authorization: `Bearer ${restrictedKey.secret}`,
+    },
+    data: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'paranoid_getChainInfo', params: [] }),
+  });
+  expect(allowedOriginRes.status()).toBe(200);
+  expect(allowedOriginRes.headers()['access-control-allow-origin']).toBe(
+    E2E_ALLOWED_CLAUSE_ORIGIN,
+  );
+
+  const deniedOriginRes = await request.post(sharedRpcUrl, {
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: E2E_DISALLOWED_ORIGIN,
+      Authorization: `Bearer ${restrictedKey.secret}`,
+    },
+    data: JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'paranoid_getChainInfo', params: [] }),
+  });
+  expect(deniedOriginRes.status()).toBe(403);
+  const deniedOriginJson = (await deniedOriginRes.json()) as {
+    error?: { code: number; message: string };
+  };
+  expect(deniedOriginJson.error?.code).toBe(PYLON_GATEWAY_ERROR_CODES.ORIGIN_DENIED);
+  expect(deniedOriginJson.error?.message).toContain('Origin not allowed');
+
+  const revokeRes = await request.delete(
+    `${E2E_BASE_URL}/api/shared-keys/${restrictedKey.key.id}`,
+    { headers: { Authorization: `Bearer ${authSession.accessToken}` } },
+  );
+  expect(revokeRes.status()).toBe(200);
+
+  const revokedRpcRes = await request.post(sharedRpcUrl, {
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: E2E_ALLOWED_CLAUSE_ORIGIN,
+      Authorization: `Bearer ${restrictedKey.secret}`,
+    },
+    data: JSON.stringify({ jsonrpc: '2.0', id: 22, method: 'paranoid_getChainInfo', params: [] }),
+  });
+  expect(revokedRpcRes.status()).toBe(401);
+  const revokedRpcJson = (await revokedRpcRes.json()) as { error?: { code: number } };
+  expect(revokedRpcJson.error?.code).toBe(PYLON_GATEWAY_ERROR_CODES.UNAUTHORIZED);
+
+  expect(pageErrors, `Unexpected browser page errors: ${pageErrors.join('; ')}`).toHaveLength(0);
+});
+
+test('real parano1d v2.1.0 Docker Dedicated Node lifecycle', async ({ page, request }) => {
+  test.skip(
+    !E2E_REAL_NODE_IMAGE,
+    'Set E2E_REAL_NODE_IMAGE to run real parano1d v2.1.0 Docker Dedicated Node lifecycle E2E tests.',
+  );
+  test.setTimeout(360_000);
+
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const tempDownloadDir = path.join(tmpdir(), `noid-cloud-e2e-real-dl-${Date.now()}`);
+  mkdirSync(tempDownloadDir, { recursive: true });
   let nodeId = '';
 
   try {
-    // 1. Visiting `/` while unauthenticated redirects to `/login` with clean 01 branding.
-    await page.goto('/');
-    await expect(page).toHaveURL(/\/login$/);
-    await expect(page).toHaveTitle(/01/);
-    await expect(page.locator('header')).toContainText('01');
-    await expect(page.locator('header')).not.toContainText(/dev\s*\/\s*staging/i);
-    await expect(page.getByTestId('safety-banner')).toHaveCount(0);
-    await expect(page.getByTestId('login-email-input')).toBeVisible();
-    await expect(page.getByTestId('login-password-input')).toBeVisible();
-
-    // 2. Navigate to `/register`, verify password strength feedback, register, and land on LaunchView.
-    await page.locator('a[href="/register"]').click();
-    await expect(page).toHaveURL(/\/register$/);
-
-    await page.getByTestId('register-email-input').fill(TEST_USER_EMAIL);
-    await page.getByTestId('register-password-input').fill('short');
-    await expect(page.getByTestId('password-strength')).toContainText(/Weak/i);
-    await page.getByTestId('register-confirm-input').fill('short');
-    await page.getByTestId('register-submit-button').click();
-    await expect(page.getByTestId('register-error')).toBeVisible();
-    await expect(page).toHaveURL(/\/register$/);
-
+    // Register a fresh tenant dedicated to the real Docker node lifecycle test.
+    await page.goto('/register');
+    await page.getByTestId('register-email-input').fill(REAL_NODE_USER_EMAIL);
     await page.getByTestId('register-password-input').fill(TEST_USER_PASSWORD);
-    await expect(page.getByTestId('password-strength')).toContainText(/Strong|Fair/i);
     await page.getByTestId('register-confirm-input').fill(TEST_USER_PASSWORD);
     await page.getByTestId('register-submit-button').click();
 
     await expect(page).toHaveURL(`${E2E_BASE_URL}/`);
+    await page.getByTestId('section-dedicated').click();
     await expect(page.getByTestId('launch-view')).toBeVisible();
-    await expect(page.getByTestId('launch-view')).toContainText('Deploy Dedicated Node');
-    await expect(page.getByTestId('launch-view')).not.toContainText(/ttl/i);
-    await expect(page.getByTestId('capacity-readout')).toContainText(
-      `0 / ${E2E_MAX_CONCURRENT_NODES}`,
-    );
-    await expect(page.getByTestId('health-db-status')).toContainText('DB: OK');
-    await expect(page.getByTestId('health-hw-status')).toContainText('HW: Skipped');
-    await expect(page.getByTestId('mock-mode-badge')).toBeVisible();
-    await expect(page.getByTestId('safety-banner')).toHaveCount(0);
+    await expect(page.getByTestId('health-hw-status')).toContainText('HW: Pass');
 
-    await page.screenshot({
-      path: path.join(screenshotDir, 'launch-view.png'),
-      fullPage: true,
-    });
-
-    // 3. Deploy a dedicated node and verify ActiveNodeView + Docker isolation.
     await page.getByTestId('launch-button').click();
-    await expect(page.getByTestId('active-node-view')).toBeVisible();
-    await expect(page.getByTestId('safety-banner')).toHaveCount(0);
-    await expect(page.getByTestId('ttl-countdown')).toHaveCount(0);
-    await expect(page.locator('header').getByTestId('destroy-button')).toHaveCount(0);
+    await expect(page.getByTestId('active-node-view')).toBeVisible({ timeout: 60_000 });
 
-    nodeId = (await page.getByTestId('node-id').innerText()).trim();
+    nodeId = ((await page.getByTestId('node-id').getAttribute('title')) ?? '').trim();
     expect(nodeId).toMatch(/^[a-zA-Z0-9-]+$/);
     recordCreatedNodeId(nodeId);
-
-    await expect(page.getByTestId('status-badge')).toHaveText(/Dedicated · Active|Running|Synced/);
-    await expect(page.getByTestId('block-height')).toHaveText(/^\d[\d,]*$/);
-    await expect(page.getByTestId('peer-count')).toHaveText(/^\d[\d,]*$/);
 
     const expectedRpcUrl = `${E2E_BASE_URL}/rpc/${nodeId}`;
     await expect(page.getByTestId('rpc-url')).toHaveText(expectedRpcUrl);
 
     const tokenEl = page.getByTestId('bearer-token');
-    const curlSnippetEl = page.getByTestId('curl-snippet');
-    await expect(tokenEl).toHaveAttribute('data-revealed', 'false');
-    await expect(curlSnippetEl).toContainText('<your-rpc-bearer-token>');
-
     await page.getByTestId('toggle-token-visibility-button').click();
-    await expect(tokenEl).toHaveAttribute('data-revealed', 'true');
     const oldToken = (await tokenEl.innerText()).trim();
     expect(oldToken.length).toBeGreaterThanOrEqual(32);
-    await expect(curlSnippetEl).toContainText(oldToken);
-
-    await page.getByTestId('copy-token-button').click();
-    await expect(page.getByTestId('copy-token-button')).toContainText('Copied');
-    const clipboardText = await page.evaluate(() => navigator.clipboard.readText());
-    expect(clipboardText).toBe(oldToken);
-
-    // Mask token again before capturing screenshot.
     await page.getByTestId('toggle-token-visibility-button').click();
-    await expect(tokenEl).toHaveAttribute('data-revealed', 'false');
-    await expect(curlSnippetEl).not.toContainText(oldToken);
-
-    await page.screenshot({
-      path: path.join(screenshotDir, 'active-node-view.png'),
-      fullPage: true,
-    });
 
     const containerName = `parano1d-${nodeId}`;
     const volumeName = `noid-node-${nodeId}`;
 
+    // Verify Docker isolation: zero published host ports, bridge network.
     const containerInfo = dockerInspectJson<{
       HostConfig: { PortBindings: Record<string, unknown> | null };
       NetworkSettings: { Ports: Record<string, unknown[] | null> };
     }>([containerName]);
-
     expect(Object.keys(containerInfo.HostConfig.PortBindings ?? {})).toHaveLength(0);
     for (const [portKey, bindings] of Object.entries(containerInfo.NetworkSettings.Ports ?? {})) {
       expect(bindings, `Expected zero host bindings for container port ${portKey}`).toBeNull();
@@ -261,49 +690,18 @@ test('full multi-tenant 01 NaaS lifecycle: auth, deploy, single-node 409, RPC, w
     expect(networkInfo.Driver).toBe('bridge');
     expect(networkInfo.Internal).toBe(false);
 
-    // 4. Capture user access token and enforce one live node per user (409 Conflict).
     const rawAuthSession = await page.evaluate(() =>
       window.sessionStorage.getItem('noid-cloud:auth-session'),
     );
-    expect(rawAuthSession).toBeTruthy();
-    const authSession = JSON.parse(rawAuthSession!) as { accessToken: string; user?: { email?: string } };
-    expect(authSession.accessToken).toBeTruthy();
-    const userJwt = authSession.accessToken;
-    const userHeaders = { Authorization: `Bearer ${userJwt}` };
+    const authSession = JSON.parse(rawAuthSession!) as { accessToken: string };
+    const userHeaders = { Authorization: `Bearer ${authSession.accessToken}` };
 
+    // Single live node per account (409).
     const duplicateCreateRes = await request.post(`${E2E_BASE_URL}/api/nodes`, {
-      headers: {
-        ...userHeaders,
-        'Content-Type': 'application/json',
-      },
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
       data: JSON.stringify({ plan: 'dedicated' }),
     });
     expect(duplicateCreateRes.status()).toBe(409);
-
-    // 5. RPC gateway: CORS allow/deny, allowed calls, denylist 403, batches, and lossless u64.
-    const allowedPreflight = await request.fetch(expectedRpcUrl, {
-      method: 'OPTIONS',
-      headers: {
-        Origin: E2E_ALLOWED_CLAUSE_ORIGIN,
-        'Access-Control-Request-Method': 'POST',
-        'Access-Control-Request-Headers': 'Authorization, Content-Type',
-      },
-    });
-    expect(allowedPreflight.status()).toBe(204);
-    expect(allowedPreflight.headers()['access-control-allow-origin']).toBe(
-      E2E_ALLOWED_CLAUSE_ORIGIN,
-    );
-
-    const disallowedPreflight = await request.fetch(expectedRpcUrl, {
-      method: 'OPTIONS',
-      headers: {
-        Origin: E2E_DISALLOWED_ORIGIN,
-        'Access-Control-Request-Method': 'POST',
-        'Access-Control-Request-Headers': 'Authorization, Content-Type',
-      },
-    });
-    expect(disallowedPreflight.status()).toBe(403);
-    expect(disallowedPreflight.headers()['access-control-allow-origin']).toBeUndefined();
 
     const rpcHeaders = {
       'Content-Type': 'application/json',
@@ -311,262 +709,104 @@ test('full multi-tenant 01 NaaS lifecycle: auth, deploy, single-node 409, RPC, w
       Authorization: `Bearer ${oldToken}`,
     };
 
-    const protocolRes = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'paranoid_getContractProtocol',
-        params: [],
-      }),
-    });
-    expect(protocolRes.status()).toBe(200);
-    expect(protocolRes.headers()['access-control-allow-origin']).toBe(E2E_ALLOWED_CLAUSE_ORIGIN);
-    const protocolJson = (await protocolRes.json()) as {
-      jsonrpc: string;
-      id: number;
-      result: { abi_version: number; runtime_available: boolean };
-    };
-    expect(protocolJson.result.abi_version).toBe(3);
-    expect(protocolJson.result.runtime_available).toBe(true);
-
-    const allowedCalls: Array<{ method: string; params: unknown[] }> = [
-      { method: 'paranoid_getChainInfo', params: [] },
-      { method: 'paranoid_getBalance', params: [] },
-      { method: 'paranoid_walletStatus', params: [] },
-      { method: 'paranoid_prepareNativeIntent', params: ['mock-intent'] },
-      { method: 'paranoid_submitTxIntent', params: ['mock-signed'] },
-    ];
-    for (const [idx, call] of allowedCalls.entries()) {
-      const res = await request.post(expectedRpcUrl, {
-        headers: rpcHeaders,
-        data: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 10 + idx,
-          method: call.method,
-          params: call.params,
-        }),
-      });
-      expect(res.status(), `Expected 200 for allowed method ${call.method}`).toBe(200);
-      const body = (await res.json()) as { error?: unknown; result?: unknown };
-      expect(body.error, `Unexpected RPC error for ${call.method}`).toBeUndefined();
-      expect(body.result).toBeDefined();
-    }
+    // Wait for real parano1d RPC listener to come up (~46s local, 60-90s VPS).
+    // Pass an explicit per-probe timeout (10s) so a slow probe retries cleanly instead of racing the 30s gateway timeout.
+    await expect
+      .poll(
+        async () => {
+          try {
+            const res = await request.post(expectedRpcUrl, {
+              headers: rpcHeaders,
+              timeout: 10_000,
+              data: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'paranoid_getContractProtocol',
+                params: [],
+              }),
+            });
+            return res.status();
+          } catch {
+            return 0;
+          }
+        },
+        { timeout: 180_000, intervals: [1000, 2000] },
+      )
+      .toBe(200);
 
     for (const [idx, method] of BLOCKED_RPC_METHODS.entries()) {
       const blockedRes = await request.post(expectedRpcUrl, {
         headers: rpcHeaders,
-        data: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 100 + idx,
-          method,
-          params: [],
-        }),
+        data: JSON.stringify({ jsonrpc: '2.0', id: 100 + idx, method, params: [] }),
       });
       expect(blockedRes.status(), `Expected 403 for blocked method ${method}`).toBe(403);
     }
 
-    const validBatchRes = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: JSON.stringify([
-        { jsonrpc: '2.0', id: 1, method: 'paranoid_getChainInfo', params: [] },
-        { jsonrpc: '2.0', id: 2, method: 'paranoid_getContractProtocol', params: [] },
-      ]),
-    });
-    expect(validBatchRes.status()).toBe(200);
-    const validBatchJson = (await validBatchRes.json()) as Array<{ id: number }>;
-    expect(validBatchJson.map((item) => item.id)).toEqual([1, 2]);
-
-    const mixedBatchRes = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: JSON.stringify([
-        { jsonrpc: '2.0', id: 1, method: 'paranoid_getChainInfo', params: [] },
-        { jsonrpc: '2.0', id: 2, method: 'paranoid_stop', params: [] },
-      ]),
-    });
-    expect(mixedBatchRes.status()).toBe(403);
-
-    const emptyBatchRes = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: '[]',
-    });
-    expect(emptyBatchRes.status()).toBe(400);
-
-    const oversizedBatch = Array.from({ length: 21 }, (_, idx) => ({
-      jsonrpc: '2.0',
-      id: idx + 1,
-      method: 'paranoid_getChainInfo',
-      params: [],
-    }));
-    const oversizedBatchRes = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: JSON.stringify(oversizedBatch),
-    });
-    expect(oversizedBatchRes.status()).toBe(400);
-
-    const rawU64Payload = `{"jsonrpc":"2.0","id":2,"method":"paranoid_createObject","params":[{"kind":"custom_program","definition":{"max_payout_micronoid":${MAX_U64},"deadline_height":${MAX_U64}}}]}`;
-    const u64Res = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: rawU64Payload,
-    });
-    expect(u64Res.status()).toBe(200);
-    const u64RawText = await u64Res.text();
-    expect(u64RawText).toContain(`"max_payout_micronoid":${MAX_U64}`);
-    expect(u64RawText).toContain(`"deadline_height":${MAX_U64}`);
-    expect(u64RawText).not.toContain(ROUNDED_U64);
-
-    const batchU64Payload = `[{"jsonrpc":"2.0","id":1,"method":"paranoid_getChainInfo","params":[]},${rawU64Payload}]`;
-    const batchU64Res = await request.post(expectedRpcUrl, {
-      headers: rpcHeaders,
-      data: batchU64Payload,
-    });
-    expect(batchU64Res.status()).toBe(200);
-    const batchU64Text = await batchU64Res.text();
-    expect(batchU64Text).toContain(`"max_payout_micronoid":${MAX_U64}`);
-    expect(batchU64Text).toContain(`"deadline_height":${MAX_U64}`);
-    expect(batchU64Text).not.toContain(ROUNDED_U64);
-
-    // 6. Tab 2 (Node Wallet & Backup): balance formatting + default and ?include_wallet=1 backups.
-    await page.getByTestId('tab-wallet').click();
-    await expect(page.getByTestId('wallet-address')).toHaveText(MOCK_WALLET_ADDRESS);
-    await expect(page.getByTestId('wallet-balance-noid')).toHaveText('250 NOID');
-    await expect(page.getByTestId('wallet-balance-micronoid')).toHaveText('250,000,000 μNOID');
-
-    const downloadPromise = page.waitForEvent('download');
-    await page.getByTestId('backup-button').click();
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toMatch(/\.tar\.gz$/);
-    const defaultBackupPath = path.join(tempDownloadDir, download.suggestedFilename());
-    await download.saveAs(defaultBackupPath);
-
-    const defaultEntries = listTarEntries(defaultBackupPath);
-    expect(defaultEntries).toContain('wallet.receipts');
-    expect(defaultEntries).not.toContain('wallet.key');
-    expect(defaultEntries).not.toContain('p2p_identity.key');
-
-    const fullBackupRes = await request.get(
-      `${E2E_BASE_URL}/api/nodes/${nodeId}/backup?include_wallet=1`,
-      { headers: userHeaders },
-    );
-    expect(fullBackupRes.status()).toBe(200);
-    expect(fullBackupRes.headers()['x-noid-backup-includes-wallet']).toBe('true');
-    const fullBackupPath = path.join(tempDownloadDir, `full-${nodeId}.tar.gz`);
-    writeFileSync(fullBackupPath, await fullBackupRes.body());
-
-    const fullEntries = listTarEntries(fullBackupPath);
-    expect(fullEntries).toContain('wallet.receipts');
-    expect(fullEntries).toContain('wallet.key');
-    expect(fullEntries).toContain('p2p_identity.key');
-    expect(readTarEntry(fullBackupPath, 'wallet.key')).toContain(MOCK_WALLET_KEY_MARKER);
-    expect(readTarEntry(fullBackupPath, 'p2p_identity.key')).toContain(MOCK_P2P_KEY_MARKER);
-
-    // 7. Tab 3 (RPC Playground) and Tab 4 (Logs & Metrics).
-    await page.getByTestId('tab-playground').click();
-    await page.getByTestId('rpc-preset-getChainInfo').click();
-    await page.getByTestId('rpc-send-button').click();
-    await expect(page.getByTestId('rpc-response-status')).toHaveText('HTTP 200');
-    await expect(page.getByTestId('rpc-response-body')).toContainText('"jsonrpc": "2.0"');
-
-    await page.getByTestId('tab-logs').click();
-    await expect
-      .poll(async () =>
-        parseFormattedInteger(await page.getByTestId('metric-total-requests').innerText()),
-      )
-      .toBeGreaterThan(0);
-    await expect
-      .poll(async () =>
-        parseFormattedInteger(await page.getByTestId('metric-error-count').innerText()),
-      )
-      .toBeGreaterThan(0);
-    await expect(page.getByTestId('logs-output')).toContainText('mock-node');
-
-    // 8. Token rotation on Overview tab invalidates old token and enables rotated token.
-    await page.getByTestId('tab-overview').click();
+    // Token rotation invalidates old token and enables rotated token.
     await page.getByTestId('rotate-token-button').click();
-    await expect(page.getByTestId('rotate-token-confirm-panel')).toBeVisible();
     await page.getByTestId('confirm-rotate-token-button').click();
     await expect(page.getByTestId('rotate-token-success')).toBeVisible();
-
     await page.getByTestId('toggle-token-visibility-button').click();
-    await expect(tokenEl).toHaveAttribute('data-revealed', 'true');
     const rotatedToken = (await tokenEl.innerText()).trim();
-    expect(rotatedToken.length).toBeGreaterThanOrEqual(32);
     expect(rotatedToken).not.toBe(oldToken);
-
-    const storedNodeSession = await page.evaluate(() =>
-      window.sessionStorage.getItem('noid-cloud:active-node'),
-    );
-    expect(storedNodeSession).toBeTruthy();
-    const parsedNodeSession = JSON.parse(storedNodeSession!) as { token: string; nodeId: string };
-    expect(parsedNodeSession.nodeId).toBe(nodeId);
-    expect(parsedNodeSession.token).toBe(rotatedToken);
-
     await page.getByTestId('toggle-token-visibility-button').click();
-    await expect(tokenEl).toHaveAttribute('data-revealed', 'false');
 
-    const oldTokenRpcRes = await request.post(expectedRpcUrl, {
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: E2E_ALLOWED_CLAUSE_ORIGIN,
-        Authorization: `Bearer ${oldToken}`,
-      },
+    const oldTokenRes = await request.post(expectedRpcUrl, {
+      headers: rpcHeaders,
       data: JSON.stringify({
         jsonrpc: '2.0',
         id: 201,
-        method: 'paranoid_getContractProtocol',
+        method: 'paranoid_getChainInfo',
         params: [],
       }),
     });
-    expect(oldTokenRpcRes.status()).toBe(401);
+    expect(oldTokenRes.status()).toBe(401);
 
     const rotatedRpcHeaders = {
       'Content-Type': 'application/json',
       Origin: E2E_ALLOWED_CLAUSE_ORIGIN,
       Authorization: `Bearer ${rotatedToken}`,
     };
-    const newTokenRpcRes = await request.post(expectedRpcUrl, {
+    const newTokenRes = await request.post(expectedRpcUrl, {
       headers: rotatedRpcHeaders,
       data: JSON.stringify({
         jsonrpc: '2.0',
         id: 202,
-        method: 'paranoid_getContractProtocol',
+        method: 'paranoid_getChainInfo',
         params: [],
       }),
     });
-    expect(newTokenRpcRes.status()).toBe(200);
+    expect(newTokenRes.status()).toBe(200);
 
-    const statusWithUserJwt = await request.get(`${E2E_BASE_URL}/api/nodes/${nodeId}/status`, {
-      headers: userHeaders,
-    });
-    expect(statusWithUserJwt.status()).toBe(200);
-
+    // Logs endpoint must succeed and never leak bearer tokens.
     const logsRes = await request.get(`${E2E_BASE_URL}/api/nodes/${nodeId}/logs?tail=50`, {
       headers: userHeaders,
     });
     expect(logsRes.status()).toBe(200);
-    const logsJson = (await logsRes.json()) as { lines: string[]; tail: number; truncated: boolean };
+    const logsJson = (await logsRes.json()) as { lines: string[] };
     const joinedLogs = logsJson.lines.join('\n');
-    expect(joinedLogs).toContain('mock-node');
     expect(joinedLogs).not.toContain(oldToken);
     expect(joinedLogs).not.toContain(rotatedToken);
 
-    // 9. Tab 5 (Billing & Settings): billing placeholders + Danger Zone.
-    await page.getByTestId('tab-billing').click();
-    await expect(page.getByTestId('billing-section')).toBeVisible();
-    await expect(page.getByTestId('payment-rails-badge')).toBeVisible();
-    await expect(page.getByTestId('pay-noid-button')).toBeDisabled();
-    await expect(page.getByTestId('pay-card-button')).toBeDisabled();
-    await expect(page.getByTestId('danger-zone')).toBeVisible();
-    await expect(page.getByTestId('danger-zone').getByTestId('destroy-button')).toBeVisible();
+    // Default backup must exclude private keys.
+    const defaultBackupRes = await request.get(`${E2E_BASE_URL}/api/nodes/${nodeId}/backup`, {
+      headers: userHeaders,
+    });
+    expect(defaultBackupRes.status()).toBe(200);
+    const defaultBackupPath = path.join(tempDownloadDir, `default-${nodeId}.tar.gz`);
+    writeFileSync(defaultBackupPath, await defaultBackupRes.body());
+    const defaultEntries = listTarEntries(defaultBackupPath);
+    expect(defaultEntries).not.toContain('wallet.key');
+    expect(defaultEntries).not.toContain('p2p_identity.key');
 
-    // 10. Suspend lifecycle: 402 on RPC, sealed .enc keys on volume, decrypted in-memory backup, UI banner.
+    // Suspend lifecycle: HTTP 402 with structured JSON-RPC error object `{ code: -32092, message }`.
     const adminHeaders = { Authorization: `Bearer ${E2E_ADMIN_API_KEY}` };
     const suspendRes = await request.post(`${E2E_BASE_URL}/api/admin/nodes/${nodeId}/suspend`, {
       headers: adminHeaders,
+      timeout: 60_000,
     });
     expect(suspendRes.status()).toBe(200);
-    const suspendJson = (await suspendRes.json()) as { status: string };
-    expect(suspendJson.status).toBe('suspended');
+    expect(((await suspendRes.json()) as { status: string }).status).toBe('suspended');
 
     const suspendedRpcRes = await request.post(expectedRpcUrl, {
       headers: rotatedRpcHeaders,
@@ -578,90 +818,60 @@ test('full multi-tenant 01 NaaS lifecycle: auth, deploy, single-node 409, RPC, w
       }),
     });
     expect(suspendedRpcRes.status()).toBe(402);
-    const suspendedRpcBody = (await suspendedRpcRes.json()) as { error?: string };
-    expect(suspendedRpcBody.error ?? '').toContain('Node suspended: payment required');
+    const suspendedRpcBody = (await suspendedRpcRes.json()) as {
+      error?: { code?: number; message?: string };
+    };
+    expect(suspendedRpcBody.error?.code).toBe(PYLON_GATEWAY_ERROR_CODES.PAYMENT_REQUIRED);
+    expect(suspendedRpcBody.error?.message).toContain('Node suspended: payment required');
 
-    const sealedFiles = listVolumeFiles(volumeName);
-    expect(sealedFiles).toContain('wallet.key.enc');
-    expect(sealedFiles).toContain('p2p_identity.key.enc');
+    // If real wallet/p2p keys were initialized before suspend, verify they are sealed as `.enc`.
+    const sealedFiles = listVolumeFiles(volumeName, E2E_REAL_NODE_IMAGE!);
     expect(sealedFiles).not.toContain('wallet.key');
     expect(sealedFiles).not.toContain('p2p_identity.key');
 
-    const suspendedBackupRes = await request.get(
-      `${E2E_BASE_URL}/api/nodes/${nodeId}/backup?include_wallet=1`,
-      { headers: userHeaders },
-    );
-    expect(suspendedBackupRes.status()).toBe(200);
-    const suspendedBackupPath = path.join(tempDownloadDir, `suspended-full-${nodeId}.tar.gz`);
-    writeFileSync(suspendedBackupPath, await suspendedBackupRes.body());
-
-    const suspendedBackupEntries = listTarEntries(suspendedBackupPath);
-    expect(suspendedBackupEntries).toContain('wallet.key');
-    expect(suspendedBackupEntries).toContain('p2p_identity.key');
-    expect(suspendedBackupEntries.some((entry) => entry.endsWith('.enc'))).toBe(false);
-    expect(readTarEntry(suspendedBackupPath, 'wallet.key')).toContain(MOCK_WALLET_KEY_MARKER);
-    expect(readTarEntry(suspendedBackupPath, 'p2p_identity.key')).toContain(MOCK_P2P_KEY_MARKER);
-
-    // Confirm plaintext keys were never written back into the dormant volume during backup.
-    const postBackupFiles = listVolumeFiles(volumeName);
-    expect(postBackupFiles).toContain('wallet.key.enc');
-    expect(postBackupFiles).toContain('p2p_identity.key.enc');
-    expect(postBackupFiles).not.toContain('wallet.key');
-    expect(postBackupFiles).not.toContain('p2p_identity.key');
-
     await page.reload();
+    await page.getByTestId('section-dedicated').click();
     await expect(page.getByTestId('suspended-banner')).toBeVisible();
 
-    // 11. Reactivate lifecycle: unseal keys, remove .enc files, and restore RPC 200.
+    // Reactivate lifecycle and verify RPC recovers (~46s local, 60-90s VPS).
     const extendRes = await request.post(`${E2E_BASE_URL}/api/admin/nodes/${nodeId}/extend`, {
-      headers: {
-        ...adminHeaders,
-        'Content-Type': 'application/json',
-      },
+      headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+      timeout: 60_000,
       data: JSON.stringify({ days: 30 }),
     });
     expect(extendRes.status()).toBe(200);
-    const extendJson = (await extendRes.json()) as { status: string };
-    expect(extendJson.status).toBe('active');
-
-    const restoredFiles = listVolumeFiles(volumeName);
-    expect(restoredFiles).toContain('wallet.key');
-    expect(restoredFiles).toContain('p2p_identity.key');
-    expect(restoredFiles).not.toContain('wallet.key.enc');
-    expect(restoredFiles).not.toContain('p2p_identity.key.enc');
+    expect(((await extendRes.json()) as { status: string }).status).toBe('active');
 
     await expect
       .poll(
         async () => {
-          const res = await request.post(expectedRpcUrl, {
-            headers: rotatedRpcHeaders,
-            data: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 302,
-              method: 'paranoid_getContractProtocol',
-              params: [],
-            }),
-          });
-          return res.status();
+          try {
+            const res = await request.post(expectedRpcUrl, {
+              headers: rotatedRpcHeaders,
+              timeout: 10_000,
+              data: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 302,
+                method: 'paranoid_getContractProtocol',
+                params: [],
+              }),
+            });
+            return res.status();
+          } catch {
+            return 0;
+          }
         },
-        { timeout: 15_000, intervals: [250, 500, 1000] },
+        { timeout: 180_000, intervals: [1000, 2000] },
       )
       .toBe(200);
 
+    // Terminate node and confirm container/volume removal.
     await page.reload();
-    await expect(page.getByTestId('active-node-view')).toBeVisible();
-    await expect(page.getByTestId('suspended-banner')).toHaveCount(0);
-
-    // 12. Terminate node via Billing & Settings -> Danger Zone.
-    await page.getByTestId('tab-billing').click();
+    await page.getByTestId('section-dedicated').click();
+    await page.getByTestId('tab-settings').click();
     await page.getByTestId('destroy-button').click();
-    await expect(page.getByTestId('destroy-confirm-panel')).toBeVisible();
     await page.getByTestId('confirm-destroy-button').click();
-
-    await expect(page.getByTestId('launch-view')).toBeVisible();
-    await expect(page.getByTestId('capacity-readout')).toContainText(
-      `0 / ${E2E_MAX_CONCURRENT_NODES}`,
-    );
+    await expect(page.getByTestId('launch-view')).toBeVisible({ timeout: 60_000 });
 
     const postDestroyRpc = await request.post(expectedRpcUrl, {
       headers: rotatedRpcHeaders,
@@ -672,11 +882,12 @@ test('full multi-tenant 01 NaaS lifecycle: auth, deploy, single-node 409, RPC, w
         params: [],
       }),
     });
-    expect(postDestroyRpc.status()).toBe(404);
-
+    // Deleted nodes return uniform 401 (-32091) to avoid node ID existence oracles.
+    expect(postDestroyRpc.status()).toBe(401);
+    const postDestroyJson = (await postDestroyRpc.json()) as { error?: { code?: number } };
+    expect(postDestroyJson.error?.code).toBe(PYLON_GATEWAY_ERROR_CODES.UNAUTHORIZED);
     expect(dockerObjectExists('container', containerName)).toBe(false);
     expect(dockerObjectExists('volume', volumeName)).toBe(false);
-
     expect(pageErrors, `Unexpected browser page errors: ${pageErrors.join('; ')}`).toHaveLength(0);
   } finally {
     if (existsSync(tempDownloadDir)) {

@@ -129,7 +129,7 @@ describe('AES-256-GCM buffer, string, and JSON encryption', () => {
   });
 
   it('round-trips UTF-8 strings and JSON payloads', () => {
-    const text = '01 dedicated node — 🔑 résumé 日本語\nline2';
+    const text = 'Pylon dedicated node — 🔑 résumé 日本語\nline2';
     const textEnvelope = encryptString(text, key);
     expect(decryptString(textEnvelope, key)).toBe(text);
 

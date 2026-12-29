@@ -158,8 +158,16 @@ describe('createStaticRoute', () => {
     expect(await fallback404.text()).toContain('CUSTOM 404');
   });
 
-  it('never falls back /api, /rpc, or /health prefixes to index.html', async () => {
-    for (const path of ['/api', '/api/unknown', '/rpc', '/rpc/unknown', '/health/unknown']) {
+  it('never falls back /api, /rpc, /v1, or /health prefixes to index.html', async () => {
+    for (const path of [
+      '/api',
+      '/api/unknown',
+      '/rpc',
+      '/rpc/unknown',
+      '/v1',
+      '/v1/rpc',
+      '/health/unknown',
+    ]) {
       const res = await app.request(path);
       expect(res.status, `Expected 404 for ${path}`).toBe(404);
       expect(res.headers.get('content-type')).toContain('application/json');

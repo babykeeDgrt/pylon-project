@@ -2,6 +2,7 @@ export {
   HARDWARE_CHECK_TIMEOUT_MS,
   HARDWARE_READY_TOKEN,
   checkHardware,
+  sanitizeHardwareCheckMessage,
   toHealthHardwareStatus,
   type CheckHardwareOptions,
   type CommandRunner,
@@ -9,6 +10,10 @@ export {
   type HardwareCheckResult,
   type HardwareGateStatus,
 } from './hardware.js';
+export {
+  UUID_RE,
+  isUuid,
+} from './ids.js';
 export {
   extractBearerToken,
   generateBearerToken,

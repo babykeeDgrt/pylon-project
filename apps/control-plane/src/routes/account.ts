@@ -33,6 +33,7 @@ function toPublicNodeSummary(
     rpcUrl: buildPublicRpcUrl(node.id, config),
     status: node.status,
     plan: node.plan,
+    allowedOrigins: node.allowedOrigins,
     paidUntil: node.paidUntil,
     suspendedAt: node.suspendedAt,
     createdAt: node.createdAt,

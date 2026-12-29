@@ -1,6 +1,6 @@
 services:
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11-alpine
     restart: unless-stopped
     ports:
       - "80:80"
@@ -25,6 +25,8 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.control-plane
     restart: unless-stopped
+    # Allow in-flight Docker lifecycle/seal/unseal/stop calls (-t 30) to finish cleanly on deploy.
+    stop_grace_period: 60s
     # No published host ports — reachable only from Caddy over the internal proxy network.
     expose:
       - "8080"
@@ -48,10 +50,13 @@ services:
       DOCKER_NETWORK: ${DOCKER_NETWORK:-noid-cloud-net}
       PARANO1D_IMAGE: ${PARANO1D_IMAGE:-noid-cloud/parano1d-node:v2.1.0}
       PARANO1D_NETWORK: ${PARANO1D_NETWORK:-mainnet}
-      PARANO1D_MOCK: ${PARANO1D_MOCK:-false}
       NODE_MEMORY_LIMIT: ${NODE_MEMORY_LIMIT:-2g}
       NODE_CPU_LIMIT: ${NODE_CPU_LIMIT:-1}
       MAX_CONCURRENT_NODES: ${MAX_CONCURRENT_NODES:-5}
+      SHARED_POOL_SIZE: ${SHARED_POOL_SIZE:-2}
+      SHARED_POOL_URLS: ${SHARED_POOL_URLS:-}
+      SHARED_POOL_POLL_INTERVAL_MS: ${SHARED_POOL_POLL_INTERVAL_MS:-12000}
+      RPC_UPSTREAM_TIMEOUT_MS: ${RPC_UPSTREAM_TIMEOUT_MS:-30000}
       RPC_RATE_LIMIT_PER_MIN: ${RPC_RATE_LIMIT_PER_MIN:-120}
       API_NODES_RATE_LIMIT_PER_MIN: ${API_NODES_RATE_LIMIT_PER_MIN:-30}
       API_CREATE_NODE_RATE_LIMIT_PER_HOUR: ${API_CREATE_NODE_RATE_LIMIT_PER_HOUR:-5}

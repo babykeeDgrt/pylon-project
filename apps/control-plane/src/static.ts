@@ -38,6 +38,8 @@ export function isReservedPathname(pathname: string): boolean {
     normalized.startsWith('/api/') ||
     normalized === '/rpc' ||
     normalized.startsWith('/rpc/') ||
+    normalized === '/v1' ||
+    normalized.startsWith('/v1/') ||
     normalized === '/health' ||
     normalized.startsWith('/health/')
   );
@@ -127,7 +129,7 @@ async function sendFileResponse(
  * Creates a Hono static asset router for `@sveltejs/adapter-static` output (`apps/web/build`).
  *
  * Security & caching rules:
- * - Never falls back `/api`, `/api/*`, `/rpc`, `/rpc/*`, or `/health*` to `index.html` (returns JSON 404).
+ * - Never falls back `/api`, `/api/*`, `/rpc`, `/rpc/*`, `/v1`, `/v1/*`, or `/health*` to `index.html` (returns JSON 404).
  * - Rejects malformed percent-encoding and null bytes with `400`.
  * - Guards against `..` and symlink path traversal outside `staticDir` with `403`.
  * - Serves `/_app/immutable/*` with `Cache-Control: public, max-age=31536000, immutable`.

@@ -79,6 +79,7 @@ describe('SqliteNodesRepository', () => {
       tokenHash: 'a'.repeat(64),
       status: 'provisioning',
       plan: 'dedicated',
+      allowedOrigins: [],
       paidUntil: '2027-01-25T08:00:00.000Z',
       suspendedAt: null,
       createdAt: '2026-12-25T08:00:00.000Z',
@@ -373,6 +374,75 @@ describe('SqliteNodesRepository', () => {
     await repo.markDeleted('rot-1');
     expect(await repo.updateTokenHash('rot-1', postDeleteHash)).toBe(false);
     expect((await repo.findById('rot-1'))?.tokenHash).toBe(rotatedHash);
+  });
+
+  it('updates allowedOrigins only for non-deleted nodes and migrates legacy tables safely', async () => {
+    const { repo } = makeRepo();
+    await repo.create({
+      id: 'orig-1',
+      userId: 'u-orig',
+      volumeName: 'v-orig-1',
+      tokenHash: 'd'.repeat(64),
+      status: 'active',
+      paidUntil: '2027-01-26T08:00:00.000Z',
+    });
+
+    expect((await repo.findById('orig-1'))?.allowedOrigins).toEqual([]);
+    const updated = await repo.updateAllowedOrigins('orig-1', ['https://dapp.example']);
+    expect(updated?.allowedOrigins).toEqual(['https://dapp.example']);
+    expect((await repo.findById('orig-1'))?.allowedOrigins).toEqual(['https://dapp.example']);
+
+    const cleared = await repo.updateAllowedOrigins('orig-1', []);
+    expect(cleared?.allowedOrigins).toEqual([]);
+
+    expect(await repo.updateAllowedOrigins('missing', ['https://dapp.example'])).toBeNull();
+    await repo.markDeleted('orig-1');
+    expect(await repo.updateAllowedOrigins('orig-1', ['https://dapp.example'])).toBeNull();
+
+    // Verify idempotent ALTER TABLE migration on an older schema lacking allowed_origins.
+    const { DatabaseSync } = await import('node:sqlite');
+    const legacyDb = new DatabaseSync(':memory:');
+    try {
+      legacyDb.exec(`
+        CREATE TABLE nodes (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          container_id TEXT,
+          volume_name TEXT NOT NULL,
+          internal_host TEXT,
+          rpc_port INTEGER NOT NULL DEFAULT 9602,
+          token_hash TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'provisioning',
+          plan TEXT NOT NULL DEFAULT 'dedicated',
+          paid_until TEXT NOT NULL,
+          suspended_at TEXT,
+          encrypted_meta TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE shared_api_keys (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          label TEXT NOT NULL,
+          key_prefix TEXT NOT NULL,
+          key_hash TEXT NOT NULL UNIQUE,
+          rate_limit_rpm INTEGER NOT NULL DEFAULT 120,
+          last_used_at TEXT,
+          revoked_at TEXT,
+          created_at TEXT NOT NULL
+        );
+      `);
+      migrateSchema(legacyDb);
+      migrateSchema(legacyDb);
+      const nodeCols = legacyDb.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
+      const keyCols = legacyDb.prepare('PRAGMA table_info(shared_api_keys)').all() as Array<{
+        name: string;
+      }>;
+      expect(nodeCols.some((c) => c.name === 'allowed_origins')).toBe(true);
+      expect(keyCols.some((c) => c.name === 'allowed_origins')).toBe(true);
+    } finally {
+      legacyDb.close();
+    }
   });
 
   it('records and retrieves per-node RPC metrics with idempotent upsert and zero defaults', async () => {

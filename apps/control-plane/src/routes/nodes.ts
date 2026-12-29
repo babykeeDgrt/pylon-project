@@ -2,6 +2,7 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import {
   isNodePlan,
   isPlainObject,
+  validateRpcAllowedOrigins,
   type NodePlan,
   type NodeRecord,
   type PublicNodeSummary,
@@ -9,6 +10,7 @@ import {
 import type { AppConfig } from '../config.js';
 import { DuplicateUserNodeError, type NodesStore } from '../db/types.js';
 import type { AuthVariables } from '../middleware/auth.js';
+import { MAX_CONTROL_PLANE_BODY_BYTES, readBoundedBodyText } from '../middleware/body.js';
 import { createCorsMiddleware } from '../middleware/cors.js';
 import {
   createRateLimiter,
@@ -23,12 +25,15 @@ import {
   NodeSuspendedError,
   type NodeProvisionerService,
 } from '../provisioner/service.js';
+import { isUuid } from '../security/ids.js';
+import { redactSecrets, stripAnsi } from '../security/redact.js';
 import { extractBearerToken } from '../security/tokens.js';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const MAX_NODE_LABEL_LENGTH = 80;
 const SAFE_FILENAME_SEGMENT_RE = /[^a-zA-Z0-9._-]/g;
+const CONTROL_OR_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 
 export interface NodesRouteDeps {
   config: Pick<
@@ -39,8 +44,14 @@ export interface NodesRouteDeps {
     | 'apiCreateNodeRateLimitPerHour'
     | 'publicBaseUrl'
     | 'port'
-  >;
-  repo: Pick<NodesStore, 'findById' | 'findLiveByUserId' | 'countActive'>;
+  > &
+    Partial<
+      Pick<
+        AppConfig,
+        'adminApiKey' | 'encryptionMasterKey' | 'supabaseServiceRoleKey' | 'supabaseAnonKey'
+      >
+    >;
+  repo: Pick<NodesStore, 'findById' | 'findLiveByUserId' | 'countActive' | 'updateAllowedOrigins'>;
   provisioner: Pick<
     NodeProvisionerService,
     'createNode' | 'getStatus' | 'openBackupStream' | 'deleteNode'
@@ -52,6 +63,33 @@ export interface NodesRouteDeps {
   createNodeRateLimiter?: RateLimiter;
   getClientIp?: (c: Context) => string;
   trustProxy?: boolean;
+  trustedProxyHops?: number;
+}
+
+function isPaidPeriodExpired(paidUntil: string, nowMs: number): boolean {
+  const paidUntilMs = Date.parse(paidUntil);
+  return Number.isNaN(paidUntilMs) || paidUntilMs <= nowMs;
+}
+
+function collectServerKnownSecrets(
+  config: NodesRouteDeps['config'],
+): string[] {
+  const secrets: string[] = [];
+  if (config.adminApiKey) {
+    secrets.push(config.adminApiKey);
+  }
+  if (config.supabaseServiceRoleKey) {
+    secrets.push(config.supabaseServiceRoleKey);
+  }
+  if (config.supabaseAnonKey) {
+    secrets.push(config.supabaseAnonKey);
+  }
+  if (config.encryptionMasterKey) {
+    secrets.push(config.encryptionMasterKey.toString('hex'));
+    secrets.push(config.encryptionMasterKey.toString('base64'));
+    secrets.push(config.encryptionMasterKey.toString('base64url'));
+  }
+  return secrets;
 }
 
 function sanitizeFilenameSegment(value: string): string {
@@ -71,6 +109,7 @@ function toPublicNodeSummary(
     rpcUrl: `${baseUrl}/rpc/${node.id}`,
     status: node.status,
     plan: node.plan,
+    allowedOrigins: node.allowedOrigins,
     paidUntil: node.paidUntil,
     suspendedAt: node.suspendedAt,
     createdAt: node.createdAt,
@@ -89,7 +128,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
 
   const corsMiddleware = createCorsMiddleware({
     allowedOrigins: deps.config.allowedOrigins,
-    allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
     exposeHeaders: [
       'X-RateLimit-Limit',
@@ -123,6 +162,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
     keyPrefix: 'api-nodes',
     getClientIp: deps.getClientIp,
     trustProxy: deps.trustProxy,
+    trustedProxyHops: deps.trustedProxyHops,
   });
 
   const createRateLimit = createRateLimitMiddleware({
@@ -130,9 +170,15 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
     keyPrefix: 'api-nodes-create',
     getClientIp: deps.getClientIp,
     trustProxy: deps.trustProxy,
+    trustedProxyHops: deps.trustedProxyHops,
   });
 
+  const serverKnownSecrets = collectServerKnownSecrets(deps.config);
+
   const findOwnedNode = async (userId: string, nodeId: string): Promise<NodeRecord | null> => {
+    if (!isUuid(nodeId)) {
+      return null;
+    }
     const node = await deps.repo.findById(nodeId);
     if (!node || node.status === 'deleted' || node.userId !== userId) {
       return null;
@@ -154,12 +200,17 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
   router.post('/api/nodes', createRateLimit, async (c) => {
     const user = c.get('user');
 
-    let rawBody = '';
-    try {
-      rawBody = await c.req.text();
-    } catch {
+    const bodyRead = await readBoundedBodyText(c, MAX_CONTROL_PLANE_BODY_BYTES);
+    if (!bodyRead.ok) {
+      if (bodyRead.reason === 'too_large') {
+        return c.json(
+          { error: `Request body exceeds ${MAX_CONTROL_PLANE_BODY_BYTES} bytes` },
+          413,
+        );
+      }
       return c.json({ error: 'Failed to read request body' }, 400);
     }
+    const rawBody = bodyRead.text;
 
     let plan: NodePlan = 'dedicated';
     let label: string | undefined;
@@ -183,6 +234,12 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
       if (parsed.label !== undefined) {
         if (typeof parsed.label !== 'string') {
           return c.json({ error: 'label must be a string' }, 400);
+        }
+        if (CONTROL_OR_BIDI_RE.test(parsed.label)) {
+          return c.json(
+            { error: 'label must not contain control or bidirectional characters' },
+            400,
+          );
         }
         const trimmedLabel = parsed.label.trim();
         if (trimmedLabel.length > MAX_NODE_LABEL_LENGTH) {
@@ -216,6 +273,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
         label,
         ownerEmail: user.email,
       });
+      c.header('Cache-Control', 'no-store');
       return c.json(created, 201);
     } catch (err) {
       if (err instanceof DuplicateUserNodeError) {
@@ -258,7 +316,7 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
     if (!node) {
       return c.json({ error: 'Node not found' }, 404);
     }
-    if (node.status === 'suspended') {
+    if (node.status === 'suspended' || isPaidPeriodExpired(node.paidUntil, now())) {
       return c.json({ error: 'Node suspended: payment required' }, 402);
     }
     if (!deps.provisioner.rotateToken) {
@@ -308,7 +366,8 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
     }
 
     const userToken = extractBearerToken(c.req.header('authorization'));
-    const knownSecrets = userToken ? [userToken] : undefined;
+    const combinedSecrets = userToken ? [userToken, ...serverKnownSecrets] : serverKnownSecrets;
+    const knownSecrets = combinedSecrets.length > 0 ? combinedSecrets : undefined;
 
     try {
       const result = await deps.provisioner.getLogs(node.id, tail, knownSecrets);
@@ -345,7 +404,17 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
       return c.json({ error: 'Node not found' }, 404);
     }
 
-    const includeWallet = c.req.query('include_wallet') === '1';
+    const rawIncludeWallet = c.req.query('include_wallet');
+    let includeWallet = false;
+    if (rawIncludeWallet !== undefined) {
+      if (rawIncludeWallet === '1' || rawIncludeWallet === 'true') {
+        includeWallet = true;
+      } else if (rawIncludeWallet === '0' || rawIncludeWallet === 'false') {
+        includeWallet = false;
+      } else {
+        return c.json({ error: 'include_wallet must be one of: 1, true, 0, false' }, 400);
+      }
+    }
 
     try {
       let isEmpty = false;
@@ -354,14 +423,26 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
       }
 
       const backup = await deps.provisioner.openBackupStream(node.id, includeWallet);
-      // Log any tar exit errors (e.g. live file changed during full backup) without
-      // triggering an unhandled rejection if the client disconnects mid-stream.
-      void backup.done.catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn(
-          `[backup] node=${node.id} includeWallet=${includeWallet} stream exited with error: ${message}`,
-        );
-      });
+      const reqSignal = c.req.raw.signal;
+      const onClientAbort = () => backup.kill();
+      if (reqSignal.aborted) {
+        backup.kill();
+      } else {
+        reqSignal.addEventListener('abort', onClientAbort, { once: true });
+      }
+
+      // Log any tar exit errors without triggering an unhandled rejection if the
+      // client disconnects mid-stream, and detach the abort listener once settled.
+      void backup.done
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[backup] node=${node.id} includeWallet=${includeWallet} stream exited with error: ${redactSecrets(stripAnsi(message), serverKnownSecrets)}`,
+          );
+        })
+        .finally(() => {
+          reqSignal.removeEventListener('abort', onClientAbort);
+        });
 
       const safeId = sanitizeFilenameSegment(node.id);
       const filename = includeWallet
@@ -385,7 +466,61 @@ export function createNodesRoute(deps: NodesRouteDeps): Hono<{ Variables: AuthVa
       if (err instanceof NodeNotReadyError) {
         return c.json({ error: 'Node is not ready for backup' }, 503);
       }
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[backup] node=${node.id} includeWallet=${includeWallet} failed to open backup stream: ${redactSecrets(stripAnsi(message), serverKnownSecrets)}`,
+      );
       return c.json({ error: 'Failed to create backup stream' }, 500);
+    }
+  });
+
+  router.patch('/api/nodes/:id/origins', async (c) => {
+    const user = c.get('user');
+    const node = await findOwnedNode(user.id, c.req.param('id'));
+    if (!node) {
+      return c.json({ error: 'Node not found' }, 404);
+    }
+
+    const bodyRead = await readBoundedBodyText(c, MAX_CONTROL_PLANE_BODY_BYTES);
+    if (!bodyRead.ok) {
+      if (bodyRead.reason === 'too_large') {
+        return c.json(
+          { error: `Request body exceeds ${MAX_CONTROL_PLANE_BODY_BYTES} bytes` },
+          413,
+        );
+      }
+      return c.json({ error: 'Failed to read request body' }, 400);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyRead.text);
+    } catch {
+      return c.json({ error: 'Invalid JSON request body' }, 400);
+    }
+
+    if (!isPlainObject(parsed)) {
+      return c.json({ error: 'Request body must be a JSON object' }, 400);
+    }
+
+    if (parsed.allowedOrigins === undefined) {
+      return c.json({ error: 'allowedOrigins must be an array of strings' }, 400);
+    }
+
+    const validatedOrigins = validateRpcAllowedOrigins(parsed.allowedOrigins);
+    if (!validatedOrigins.ok) {
+      return c.json({ error: validatedOrigins.error }, 400);
+    }
+
+    try {
+      const updated = await deps.repo.updateAllowedOrigins(node.id, validatedOrigins.origins);
+      if (!updated) {
+        return c.json({ error: 'Node not found' }, 404);
+      }
+      c.header('Cache-Control', 'no-store');
+      return c.json({ node: toPublicNodeSummary(updated, deps.config) }, 200);
+    } catch {
+      return c.json({ error: 'Failed to update node allowed origins' }, 500);
     }
   });
 

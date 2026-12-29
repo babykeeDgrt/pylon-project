@@ -13,12 +13,14 @@ import {
   E2E_MAX_CONCURRENT_NODES,
   E2E_PAID_PERIOD_DAYS,
   E2E_PORT,
+  E2E_REAL_NODE_IMAGE,
   E2E_STATE_FILE,
   E2E_SUSPENDED_GRACE_DAYS,
   REPO_ROOT,
   WEB_BUILD_DIR,
   type E2EState,
 } from './env.js';
+import { startV210RpcStub } from './v210-rpc-stub.js';
 
 async function waitForHealth(baseUrl: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -38,7 +40,7 @@ async function waitForHealth(baseUrl: string, timeoutMs: number): Promise<void> 
   throw new Error(`Control plane did not become healthy within ${timeoutMs}ms: ${String(lastError)}`);
 }
 
-export default async function globalSetup(): Promise<void> {
+export default async function globalSetup(): Promise<() => Promise<void>> {
   if (!existsSync(CONTROL_PLANE_ENTRY)) {
     throw new Error(`Built control plane missing at ${CONTROL_PLANE_ENTRY}. Run "pnpm build" first.`);
   }
@@ -46,36 +48,45 @@ export default async function globalSetup(): Promise<void> {
     throw new Error(`Built web UI missing at ${WEB_BUILD_DIR}. Run "pnpm build" first.`);
   }
 
+  const stub = await startV210RpcStub();
   const tempDir = mkdtempSync(path.join(tmpdir(), 'noid-cloud-e2e-'));
   const dbPath = path.join(tempDir, 'noid-cloud-e2e.db');
 
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    NODE_ENV: 'test',
+    HOST: E2E_HOST,
+    PORT: String(E2E_PORT),
+    DATABASE_PATH: dbPath,
+    STATIC_DIR: WEB_BUILD_DIR,
+    AUTH_MODE: 'local-test',
+    ENCRYPTION_MASTER_KEY: E2E_ENCRYPTION_MASTER_KEY,
+    ADMIN_API_KEY: E2E_ADMIN_API_KEY,
+    SUSPENDED_GRACE_DAYS: String(E2E_SUSPENDED_GRACE_DAYS),
+    PAID_PERIOD_DAYS: String(E2E_PAID_PERIOD_DAYS),
+    ALLOWED_ORIGINS: E2E_ALLOWED_ORIGINS,
+    DOCKER_NETWORK: E2E_DOCKER_NETWORK,
+    MAX_CONCURRENT_NODES: String(E2E_MAX_CONCURRENT_NODES),
+    SHARED_POOL_URLS: stub.url,
+    SHARED_POOL_POLL_INTERVAL_MS: '1000',
+    // Keep rate limits generous enough for assertions while still active.
+    RPC_RATE_LIMIT_PER_MIN: '120',
+    API_NODES_RATE_LIMIT_PER_MIN: '120',
+    API_CREATE_NODE_RATE_LIMIT_PER_HOUR: '20',
+  };
+
+  if (E2E_REAL_NODE_IMAGE) {
+    env.PARANO1D_IMAGE = E2E_REAL_NODE_IMAGE;
+  }
+
   const child = spawn(process.execPath, [CONTROL_PLANE_ENTRY], {
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      NODE_ENV: 'test',
-      HOST: E2E_HOST,
-      PORT: String(E2E_PORT),
-      DATABASE_PATH: dbPath,
-      STATIC_DIR: WEB_BUILD_DIR,
-      AUTH_MODE: 'local-test',
-      PARANO1D_MOCK: '1',
-      ENCRYPTION_MASTER_KEY: E2E_ENCRYPTION_MASTER_KEY,
-      ADMIN_API_KEY: E2E_ADMIN_API_KEY,
-      SUSPENDED_GRACE_DAYS: String(E2E_SUSPENDED_GRACE_DAYS),
-      PAID_PERIOD_DAYS: String(E2E_PAID_PERIOD_DAYS),
-      ALLOWED_ORIGINS: E2E_ALLOWED_ORIGINS,
-      DOCKER_NETWORK: E2E_DOCKER_NETWORK,
-      MAX_CONCURRENT_NODES: String(E2E_MAX_CONCURRENT_NODES),
-      // Keep rate limits generous enough for assertions while still active.
-      RPC_RATE_LIMIT_PER_MIN: '120',
-      API_NODES_RATE_LIMIT_PER_MIN: '120',
-      API_CREATE_NODE_RATE_LIMIT_PER_HOUR: '20',
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
   if (!child.pid) {
+    await stub.close();
     throw new Error('Failed to spawn control plane process');
   }
 
@@ -94,18 +105,20 @@ export default async function globalSetup(): Promise<void> {
     dbPath,
     dockerNetwork: E2E_DOCKER_NETWORK,
     baseUrl: E2E_BASE_URL,
+    stubUrl: stub.url,
     createdNodeIds: [],
   };
   writeFileSync(E2E_STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
 
   try {
-    await waitForHealth(E2E_BASE_URL, 15_000);
+    await waitForHealth(E2E_BASE_URL, 20_000);
   } catch (err) {
     try {
       child.kill('SIGTERM');
     } catch {
       // Ignore already exited process.
     }
+    await stub.close();
     throw new Error(`${String(err)}\nControl plane output:\n${startupOutput}`);
   }
 
@@ -115,4 +128,8 @@ export default async function globalSetup(): Promise<void> {
   child.stdout?.resume();
   child.stderr?.resume();
   child.unref();
+
+  return async () => {
+    await stub.close();
+  };
 }

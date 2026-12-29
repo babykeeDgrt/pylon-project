@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { isPlainObject, type AuthMode } from '@noid-cloud/shared';
 import { LocalAuthError, type LocalAuthStore } from '../db/local-auth.js';
+import { MAX_CONTROL_PLANE_BODY_BYTES, readBoundedBodyText } from '../middleware/body.js';
 import { createCorsMiddleware } from '../middleware/cors.js';
 import {
   createRateLimiter,
@@ -19,22 +20,38 @@ export interface AuthRouteDeps {
   rateLimiter?: RateLimiter;
   getClientIp?: (c: Context) => string;
   trustProxy?: boolean;
+  trustedProxyHops?: number;
 }
 
 async function parseCredentialsBody(
   c: Context,
-): Promise<{ ok: true; email: string; password: string } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; email: string; password: string }
+  | { ok: false; status: 400 | 413; error: string }
+> {
+  const bodyRead = await readBoundedBodyText(c, MAX_CONTROL_PLANE_BODY_BYTES);
+  if (!bodyRead.ok) {
+    if (bodyRead.reason === 'too_large') {
+      return {
+        ok: false,
+        status: 413,
+        error: `Request body exceeds ${MAX_CONTROL_PLANE_BODY_BYTES} bytes`,
+      };
+    }
+    return { ok: false, status: 400, error: 'Failed to read request body' };
+  }
+
   let raw: unknown;
   try {
-    raw = await c.req.json();
+    raw = JSON.parse(bodyRead.text);
   } catch {
-    return { ok: false, error: 'Invalid JSON request body' };
+    return { ok: false, status: 400, error: 'Invalid JSON request body' };
   }
   if (!isPlainObject(raw)) {
-    return { ok: false, error: 'Request body must be a JSON object' };
+    return { ok: false, status: 400, error: 'Request body must be a JSON object' };
   }
   if (typeof raw.email !== 'string' || typeof raw.password !== 'string') {
-    return { ok: false, error: 'Email and password are required' };
+    return { ok: false, status: 400, error: 'Email and password are required' };
   }
   return { ok: true, email: raw.email, password: raw.password };
 }
@@ -67,6 +84,7 @@ export function createAuthRoute(deps: AuthRouteDeps): Hono {
     keyPrefix: 'api-auth',
     getClientIp: deps.getClientIp,
     trustProxy: deps.trustProxy,
+    trustedProxyHops: deps.trustedProxyHops,
   });
 
   router.use('/api/auth/*', corsMiddleware, rateLimitMiddleware);
@@ -84,7 +102,7 @@ export function createAuthRoute(deps: AuthRouteDeps): Hono {
   router.post('/api/auth/register', async (c) => {
     const body = await parseCredentialsBody(c);
     if (!body.ok) {
-      return c.json({ error: body.error }, 400);
+      return c.json({ error: body.error }, body.status);
     }
     try {
       const result = localAuth.register(body.email, body.password);
@@ -101,7 +119,7 @@ export function createAuthRoute(deps: AuthRouteDeps): Hono {
   router.post('/api/auth/login', async (c) => {
     const body = await parseCredentialsBody(c);
     if (!body.ok) {
-      return c.json({ error: body.error }, 400);
+      return c.json({ error: body.error }, body.status);
     }
     try {
       const result = localAuth.login(body.email, body.password);

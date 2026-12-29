@@ -1,5 +1,6 @@
 node_modules/
 dist/
+supabase/
 build/
 .svelte-kit/
 *.db
@@ -13,3 +14,7 @@ test-results/
 coverage/
 *.tsbuildinfo
 .DS_Store
+private
+
+# remove later 
+examples/

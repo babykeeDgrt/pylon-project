@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import type { PublicConfigResponse } from '@noid-cloud/shared';
 	import { ApiError } from '$lib/api';
@@ -10,6 +11,7 @@
 	} from '$lib/auth';
 	import AuthOAuthButtons from '$lib/components/AuthOAuthButtons.svelte';
 	import Icon from '$lib/components/Icon.svelte';
+	import PylonLogo from '$lib/components/PylonLogo.svelte';
 	import { fetchPublicConfig } from '$lib/config';
 	import { sessionState, setAuthState } from '$lib/session-state.svelte';
 
@@ -52,17 +54,17 @@
 
 	let strengthBarColor = $derived(
 		strength.label === 'Strong'
-			? 'bg-emerald-400'
+			? 'bg-[var(--accent)]'
 			: strength.label === 'Fair'
-				? 'bg-amber-400'
-				: 'bg-rose-400'
+				? 'bg-[var(--amber)]'
+				: 'bg-[var(--rose)]'
 	);
 	let strengthTextColor = $derived(
 		strength.label === 'Strong'
-			? 'text-emerald-300'
+			? 'text-[var(--accent-text)]'
 			: strength.label === 'Fair'
-				? 'text-amber-300'
-				: 'text-rose-300'
+				? 'text-[var(--amber-text)]'
+				: 'text-[var(--rose-text)]'
 	);
 	let strengthWidth = $derived(
 		strength.score === 0 ? '0%' : strength.score === 1 ? '33%' : strength.score === 2 ? '66%' : '100%'
@@ -73,7 +75,9 @@
 
 		void (async () => {
 			try {
-				const auth = await getAuthSession({ config: sessionState.config ?? undefined });
+				const auth = await getAuthSession({
+					config: untrack(() => sessionState.config ?? undefined)
+				});
 				if (!active) return;
 				config = auth.config;
 				setAuthState(auth.config, auth.accessToken, auth.user);
@@ -153,44 +157,46 @@
 	}
 </script>
 
-<div class="mx-auto flex max-w-md flex-col justify-center py-6 sm:py-10">
+<main
+	id="main-content"
+	tabindex="-1"
+	class="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4 py-10 outline-none sm:px-6"
+>
 	<section
 		aria-labelledby="register-heading"
-		class="space-y-6 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6 shadow-xl sm:p-8"
+		class="card space-y-6 rounded-[var(--radius-lg)] p-6 sm:p-8"
 	>
 		<div class="space-y-2 text-center">
-			<span
-				class="mx-auto flex h-11 w-11 items-center justify-center rounded-lg border border-emerald-500/50 bg-zinc-950 font-mono text-lg font-bold tracking-tighter text-emerald-300 shadow-[inset_0_1px_0_rgba(52,211,153,0.18)]"
-				aria-hidden="true"
+			<PylonLogo size={40} class="mx-auto" />
+			<h1
+				id="register-heading"
+				class="text-xl font-semibold tracking-tight text-[var(--text)] sm:text-[22px]"
 			>
-				01
-			</span>
-			<h1 id="register-heading" class="text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl">
-				Create your 01 account
+				Create your Pylon account
 			</h1>
-			<p class="text-xs leading-relaxed text-zinc-400">
+			<p class="text-xs leading-relaxed text-[var(--text-muted)]">
 				Deploy a dedicated single-tenant Parano1d node with authenticated RPC and AES-256-GCM key
 				sealing.
 			</p>
 		</div>
 
 		{#if checkingSession}
-			<div class="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
-				<Icon name="spinner" class="h-4 w-4 text-emerald-400" />
+			<div class="flex items-center justify-center gap-2 py-8 text-xs text-[var(--text-muted)]">
+				<Icon name="spinner" class="h-4 w-4 text-[var(--accent-text)]" />
 				<span>Checking session…</span>
 			</div>
 		{:else if confirmationNotice}
 			<div
 				data-testid="register-notice"
 				role="status"
-				class="space-y-4 rounded-xl border border-emerald-500/40 bg-emerald-950/35 p-5 text-center text-sm text-emerald-100"
+				class="banner banner-emerald flex-col items-center justify-center gap-4 p-5 text-center text-sm"
 			>
-				<Icon name="mail" class="mx-auto h-7 w-7 text-emerald-400" />
-				<p class="leading-relaxed">{confirmationNotice}</p>
+				<Icon name="mail" class="h-7 w-7 text-[var(--accent-text)]" />
+				<p class="leading-relaxed text-[var(--text)]">{confirmationNotice}</p>
 				<a
 					href="/login"
 					data-testid="login-link"
-					class="inline-flex items-center justify-center rounded-lg border border-emerald-400/50 bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+					class="btn btn-primary rounded-[var(--radius)] px-4 py-2 text-xs"
 				>
 					Go to Sign In
 				</a>
@@ -203,17 +209,19 @@
 				onSelectProvider={handleOAuth}
 			/>
 
-			<div class="relative flex items-center" aria-hidden="true">
-				<div class="flex-1 border-t border-zinc-800"></div>
-				<span class="px-3 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-					or email
-				</span>
-				<div class="flex-1 border-t border-zinc-800"></div>
-			</div>
+			{#if config?.authMode === 'supabase'}
+				<div class="relative flex items-center" aria-hidden="true">
+					<div class="flex-1 border-t border-[var(--border)]"></div>
+					<span class="px-3 text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
+						or email
+					</span>
+					<div class="flex-1 border-t border-[var(--border)]"></div>
+				</div>
+			{/if}
 
 			<form onsubmit={handleSubmit} class="space-y-4" novalidate>
 				<div class="space-y-1.5">
-					<label for="register-email" class="block text-xs font-semibold uppercase tracking-wider text-zinc-300">
+					<label for="register-email" class="block text-xs font-medium text-[var(--text-muted)]">
 						Email Address
 					</label>
 					<input
@@ -226,16 +234,17 @@
 						enterkeyhint="next"
 						required
 						bind:value={email}
+						oninput={() => {
+							if (serverError) serverError = null;
+						}}
 						onblur={() => (touchedEmail = true)}
 						aria-invalid={emailError ? 'true' : 'false'}
 						aria-describedby={emailError ? 'register-email-error' : undefined}
 						placeholder="you@example.com"
-						class="w-full rounded-lg border bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition {emailError
-							? 'border-rose-500'
-							: 'border-zinc-700 hover:border-zinc-500'}"
+						class="input py-2.5 text-sm"
 					/>
 					{#if emailError}
-						<p id="register-email-error" class="flex items-center gap-1.5 text-xs text-rose-300">
+						<p id="register-email-error" class="flex items-center gap-1.5 text-xs text-[var(--rose-text)]">
 							<Icon name="warning" class="h-3.5 w-3.5 shrink-0" />
 							<span>{emailError}</span>
 						</p>
@@ -243,10 +252,10 @@
 				</div>
 
 				<div class="space-y-1.5">
-					<label for="register-password" class="block text-xs font-semibold uppercase tracking-wider text-zinc-300">
+					<label for="register-password" class="block text-xs font-medium text-[var(--text-muted)]">
 						Password
 					</label>
-					<p id="register-password-rules" class="text-[11px] text-zinc-400">
+					<p id="register-password-rules" class="text-[11px] text-[var(--text-subtle)]">
 						Minimum 8 characters with at least one letter and one number.
 					</p>
 					<div class="relative flex items-center">
@@ -260,20 +269,21 @@
 							enterkeyhint="next"
 							required
 							bind:value={password}
+							oninput={() => {
+								if (serverError) serverError = null;
+							}}
 							onblur={() => (touchedPassword = true)}
 							aria-invalid={passwordError ? 'true' : 'false'}
 							aria-describedby="register-password-rules{passwordError ? ' register-password-error' : ''}"
 							placeholder="Create a strong password"
-							class="w-full rounded-lg border bg-zinc-950 py-2.5 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition {passwordError
-								? 'border-rose-500'
-								: 'border-zinc-700 hover:border-zinc-500'}"
+							class="input py-2.5 pr-11 text-sm"
 						/>
 						<button
 							type="button"
 							aria-pressed={showPassword}
 							aria-label={showPassword ? 'Hide password' : 'Show password'}
 							onclick={() => (showPassword = !showPassword)}
-							class="absolute right-2 rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+							class="btn btn-ghost icon-btn absolute right-1.5"
 						>
 							<Icon name={showPassword ? 'eye-off' : 'eye'} class="h-4 w-4" />
 						</button>
@@ -282,12 +292,12 @@
 					<!-- Live password strength readout -->
 					<div data-testid="password-strength" class="space-y-1.5 pt-1">
 						<div class="flex items-center justify-between text-[11px]">
-							<span class="text-zinc-400">Password strength</span>
-							<span class="font-semibold {password.length > 0 ? strengthTextColor : 'text-zinc-500'}">
+							<span class="text-[var(--text-muted)]">Password strength</span>
+							<span class="font-medium {password.length > 0 ? strengthTextColor : 'text-[var(--text-subtle)]'}">
 								{password.length > 0 ? strength.label : '—'}
 							</span>
 						</div>
-						<div class="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+						<div class="h-1.5 w-full overflow-hidden rounded-full border border-[var(--border)] bg-[var(--surface-inset)]">
 							<div
 								class="h-full rounded-full transition-all {strengthBarColor}"
 								style="width: {strengthWidth}"
@@ -296,7 +306,7 @@
 					</div>
 
 					{#if passwordError}
-						<p id="register-password-error" class="flex items-center gap-1.5 text-xs text-rose-300">
+						<p id="register-password-error" class="flex items-center gap-1.5 text-xs text-[var(--rose-text)]">
 							<Icon name="warning" class="h-3.5 w-3.5 shrink-0" />
 							<span>{passwordError}</span>
 						</p>
@@ -304,7 +314,7 @@
 				</div>
 
 				<div class="space-y-1.5">
-					<label for="register-confirm" class="block text-xs font-semibold uppercase tracking-wider text-zinc-300">
+					<label for="register-confirm" class="block text-xs font-medium text-[var(--text-muted)]">
 						Confirm Password
 					</label>
 					<div class="relative flex items-center">
@@ -317,26 +327,27 @@
 							enterkeyhint="done"
 							required
 							bind:value={confirmPassword}
+							oninput={() => {
+								if (serverError) serverError = null;
+							}}
 							onblur={() => (touchedConfirm = true)}
 							aria-invalid={confirmError ? 'true' : 'false'}
 							aria-describedby={confirmError ? 'register-confirm-error' : undefined}
 							placeholder="Re-enter your password"
-							class="w-full rounded-lg border bg-zinc-950 py-2.5 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition {confirmError
-								? 'border-rose-500'
-								: 'border-zinc-700 hover:border-zinc-500'}"
+							class="input py-2.5 pr-11 text-sm"
 						/>
 						<button
 							type="button"
 							aria-pressed={showConfirm}
 							aria-label={showConfirm ? 'Hide confirmation password' : 'Show confirmation password'}
 							onclick={() => (showConfirm = !showConfirm)}
-							class="absolute right-2 rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+							class="btn btn-ghost icon-btn absolute right-1.5"
 						>
 							<Icon name={showConfirm ? 'eye-off' : 'eye'} class="h-4 w-4" />
 						</button>
 					</div>
 					{#if confirmError}
-						<p id="register-confirm-error" class="flex items-center gap-1.5 text-xs text-rose-300">
+						<p id="register-confirm-error" class="flex items-center gap-1.5 text-xs text-[var(--rose-text)]">
 							<Icon name="warning" class="h-3.5 w-3.5 shrink-0" />
 							<span>{confirmError}</span>
 						</p>
@@ -347,9 +358,9 @@
 					<div
 						data-testid="register-error"
 						role="alert"
-						class="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-100"
+						class="banner banner-rose justify-start gap-2 text-xs"
 					>
-						<Icon name="warning" class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+						<Icon name="warning" class="mt-0.5 h-4 w-4 shrink-0" />
 						<span>{serverError}</span>
 					</div>
 				{/if}
@@ -358,7 +369,7 @@
 					type="submit"
 					data-testid="register-submit-button"
 					disabled={submitting || oauthBusy !== null}
-					class="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-400/50 bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+					class="btn btn-primary w-full rounded-[var(--radius)] py-2.5 text-sm"
 				>
 					{#if submitting}
 						<Icon name="spinner" class="h-4 w-4" />
@@ -369,16 +380,16 @@
 				</button>
 			</form>
 
-			<p class="text-center text-xs text-zinc-400">
+			<p class="text-center text-xs text-[var(--text-muted)]">
 				Already have an account?
 				<a
 					href="/login"
 					data-testid="login-link"
-					class="font-semibold text-emerald-300 hover:text-emerald-200 hover:underline"
+					class="font-medium text-[var(--accent-text)] hover:underline"
 				>
 					Sign in
 				</a>
 			</p>
 		{/if}
 	</section>
-</div>
+</main>

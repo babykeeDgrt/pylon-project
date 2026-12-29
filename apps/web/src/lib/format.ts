@@ -1,10 +1,10 @@
 import {
 	MICRONOID_PER_NOID,
 	NOID_DECIMALS,
-	type HealthResponse,
 	type NodeStatus,
 	type NodeStatusResponse,
-	type PublicNodeSummary
+	type PublicNodeSummary,
+	type SharedPoolStatusResponse
 } from '@noid-cloud/shared';
 
 export const ACTIVE_NODE_STORAGE_KEY = 'noid-cloud:active-node';
@@ -81,13 +81,23 @@ export const RPC_PLAYGROUND_PRESETS: readonly RpcPlaygroundPreset[] = [
 		id: 'prepareNativeIntent',
 		label: 'prepareNativeIntent',
 		method: 'paranoid_prepareNativeIntent',
-		description: 'Prepare a native intent. Param 0 must be an encoded intent string.',
+		description:
+			'Prepare a client-authorized native intent with [owner, canonicalNativeRequest, expectedParentHash | null]. Field order in canonicalNativeRequest affects the BLAKE3 plan_id.',
 		payload: JSON.stringify(
 			{
 				jsonrpc: '2.0',
 				id: 1,
 				method: 'paranoid_prepareNativeIntent',
-				params: ['<native-intent-payload>']
+				params: [
+					'o1...',
+					{
+						action: 'transfer_token',
+						asset_id: '<64-hex>',
+						units: '<base-unit-string>',
+						recipient: 'o1...'
+					},
+					null
+				]
 			},
 			null,
 			2
@@ -169,19 +179,27 @@ export function formatJsonLossless(rawText: string, indentUnit = '  '): string {
 		return rawText;
 	}
 
-	let out = '';
+	const parts: string[] = [];
 	let depth = 0;
 	let inString = false;
 	let escaped = false;
+	let chunkStart = 0;
 
-	const writeIndent = () => {
-		out += indentUnit.repeat(depth);
+	const flushChunk = (end: number) => {
+		if (end > chunkStart) {
+			parts.push(trimmed.slice(chunkStart, end));
+		}
+	};
+
+	const pushIndent = () => {
+		if (depth > 0) {
+			parts.push(indentUnit.repeat(depth));
+		}
 	};
 
 	for (let i = 0; i < trimmed.length; i++) {
 		const ch = trimmed[i];
 		if (inString) {
-			out += ch;
 			if (escaped) {
 				escaped = false;
 			} else if (ch === '\\') {
@@ -193,13 +211,15 @@ export function formatJsonLossless(rawText: string, indentUnit = '  '): string {
 		}
 
 		if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+			flushChunk(i);
+			chunkStart = i + 1;
 			continue;
 		}
 
 		if (ch === '"') {
 			inString = true;
-			out += ch;
 		} else if (ch === '{' || ch === '[') {
+			flushChunk(i);
 			let j = i + 1;
 			while (
 				j < trimmed.length &&
@@ -209,29 +229,35 @@ export function formatJsonLossless(rawText: string, indentUnit = '  '): string {
 			}
 			const closing = ch === '{' ? '}' : ']';
 			if (j < trimmed.length && trimmed[j] === closing) {
-				out += ch + closing;
+				parts.push(ch + closing);
 				i = j;
 			} else {
 				depth++;
-				out += ch + '\n';
-				writeIndent();
+				parts.push(ch + '\n');
+				pushIndent();
 			}
+			chunkStart = i + 1;
 		} else if (ch === '}' || ch === ']') {
+			flushChunk(i);
 			depth = Math.max(0, depth - 1);
-			out += '\n';
-			writeIndent();
-			out += ch;
+			parts.push('\n');
+			pushIndent();
+			parts.push(ch);
+			chunkStart = i + 1;
 		} else if (ch === ',') {
-			out += ',\n';
-			writeIndent();
+			flushChunk(i);
+			parts.push(',\n');
+			pushIndent();
+			chunkStart = i + 1;
 		} else if (ch === ':') {
-			out += ': ';
-		} else {
-			out += ch;
+			flushChunk(i);
+			parts.push(': ');
+			chunkStart = i + 1;
 		}
 	}
 
-	return out;
+	flushChunk(trimmed.length);
+	return parts.join('');
 }
 
 /**
@@ -389,6 +415,13 @@ export function buildCurlSnippet(rpcUrl: string, token: string): string {
 }
 
 /**
+ * Builds a copyable `curl` snippet calling `paranoid_getContractProtocol` against `/v1/rpc`.
+ */
+export function buildSharedRpcCurlSnippet(rpcUrl: string, apiKey: string): string {
+	return buildCurlSnippet(rpcUrl, apiKey);
+}
+
+/**
  * Builds a copyable TypeScript `fetch` snippet calling `paranoid_getContractProtocol`.
  * Reads the response as text to preserve lossless `u64` integer values.
  */
@@ -460,7 +493,7 @@ export function getStatusDisplay(
 					tone: 'sky',
 					icon: 'pulse',
 					description:
-						'Node is initializing (first boot can take ~1 minute before RPC responds).'
+						'Node is initializing (first boot can take ~1–2 minutes before RPC responds).'
 				};
 			}
 			return {
@@ -487,11 +520,46 @@ export function getStatusDisplay(
 }
 
 /**
- * Detects whether the control plane appears to be running in mock mode from `/health`.
+ * Maps a shared pool status response (or `null` before first poll) to badge label, tone, and icon.
  */
-export function isMockMode(health: HealthResponse | null): boolean {
-	if (!health?.hardwareCheckMessage) return false;
-	return /(?:^|[^a-z0-9])mock(?:[^a-z0-9]|$)/i.test(health.hardwareCheckMessage);
+export function getSharedPoolStatusDisplay(status: SharedPoolStatusResponse | null): {
+	label: string;
+	tone: StatusTone;
+	icon: StatusIcon;
+} {
+	if (status === null) {
+		return { label: 'Checking pool…', tone: 'zinc', icon: 'pulse' };
+	}
+
+	const tipSuffix =
+		status.highestTip !== null ? ` · Tip #${status.highestTip.toLocaleString()}` : '';
+
+	switch (status.status) {
+		case 'healthy':
+			return {
+				label: `Healthy · ${status.healthyNodes}/${status.totalNodes} nodes${tipSuffix}`,
+				tone: 'emerald',
+				icon: 'check'
+			};
+		case 'degraded':
+			return {
+				label: `Degraded · ${status.healthyNodes}/${status.totalNodes} nodes${tipSuffix}`,
+				tone: 'amber',
+				icon: 'warning'
+			};
+		case 'syncing':
+			return {
+				label: `Syncing · ${status.healthyNodes}/${status.totalNodes} nodes${tipSuffix}`,
+				tone: 'sky',
+				icon: 'pulse'
+			};
+		case 'unavailable':
+			return {
+				label: `Unavailable · 0/${status.totalNodes} nodes`,
+				tone: 'rose',
+				icon: 'stop'
+			};
+	}
 }
 
 /**
@@ -524,9 +592,12 @@ export function extractBackupFilename(
 	return `noid-node-${safeId}${suffix}.tar.gz`;
 }
 
-function sanitizeFilename(raw: string): string {
+export function sanitizeFilename(raw: string): string {
 	return raw
 		.replace(/[\r\n\0]/g, '')
-		.replace(/[/\\]/g, '')
+		.replace(/[/\\"]/g, '')
+		.replace(/\.\.+/g, '')
+		.trim()
+		.replace(/^\.+/, '')
 		.trim();
 }

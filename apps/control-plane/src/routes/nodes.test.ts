@@ -105,17 +105,57 @@ function createHarness(options: {
   const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
     const body = JSON.parse(String(init?.body)) as { method: string };
     if (body.method === 'paranoid_getChainInfo') {
-      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { height: 420 } }));
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            height: 420,
+            best_hash: 'b'.repeat(64),
+            difficulty_target: '0'.repeat(64),
+            active_slot_count: 64,
+            log_slots: 6,
+            circulating_supply_micronoid: '500000000',
+          },
+        }),
+      );
     }
     if (body.method === 'paranoid_getPeerCount') {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 5 }));
     }
     if (body.method === 'paranoid_getNodeStatus') {
-      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { synced: true } }));
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            testnet: false,
+            synced: true,
+            sync_stage: 'tip',
+            mining: false,
+            mining_ready: false,
+            mining_confirmed_peers: 5,
+            mining_required_peers: 2,
+            isolated_mining: false,
+            backend: 'native',
+            available_threads: 4,
+            worker_threads: 2,
+            p2p_healthy: true,
+            p2p_heartbeat_age_ms: 80,
+            p2p_connected_peers: 5,
+            p2p_dispatchable_peers: 5,
+            p2p_relay_reservations: 0,
+            p2p_control_queue: 0,
+            p2p_header_queue: 0,
+            p2p_data_queue: 0,
+            p2p_pending_requests: 0,
+          },
+        }),
+      );
     }
     if (body.method === 'paranoid_walletStatus') {
       return new Response(
-        '{"jsonrpc":"2.0","id":1,"result":{"address":"o1statuswallet","balance_micronoid":18446744073709551615}}',
+        '{"jsonrpc":"2.0","id":1,"result":{"exists":true,"address":"o1statuswallet","active_index":0,"balance_micronoid":18446744073709551615,"balance_noid":18446744073709.55,"utxo_count":2,"address_count":1}}',
       );
     }
     return new Response('', { status: 404 });
@@ -127,8 +167,6 @@ function createHarness(options: {
     config: {
       dockerNetwork: 'noid-cloud-net',
       parano1dImage: 'noid-cloud/parano1d-node:local',
-      parano1dMockImage: 'noid-cloud/parano1d-node:mock',
-      parano1dMock: true,
       parano1dNetwork: 'mainnet',
       maxConcurrentNodes: options.maxConcurrentNodes ?? 5,
       paidPeriodDays: 30,
@@ -194,6 +232,7 @@ describe('/api/nodes routes (user-authenticated multi-tenant)', () => {
     });
     expect(ok.status).toBe(204);
     expect(ok.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5173');
+    expect(ok.headers.get('access-control-allow-methods')).toContain('PATCH');
 
     const blocked = await app.request('/api/nodes/node-1/backup', {
       method: 'OPTIONS',
@@ -346,5 +385,166 @@ describe('/api/nodes routes (user-authenticated multi-tenant)', () => {
       headers: { Authorization: 'Bearer token-alice', 'x-test-ip': '10.0.0.9' },
     });
     expect(over.status).toBe(429);
+  });
+
+  it('sets Cache-Control: no-store on POST /api/nodes, caps body at 64 KiB, and validates label control/bidi chars', async () => {
+    const { app } = setup();
+    const alice = { Authorization: 'Bearer token-alice', 'Content-Type': 'application/json' };
+
+    const huge = await app.request('/api/nodes', {
+      method: 'POST',
+      headers: alice,
+      body: JSON.stringify({ label: 'x'.repeat(70_000) }),
+    });
+    expect(huge.status).toBe(413);
+
+    for (const badLabel of ['bad\u0007', 'bad\u202e', 'bad\u007f']) {
+      const res = await app.request('/api/nodes', {
+        method: 'POST',
+        headers: alice,
+        body: JSON.stringify({ label: badLabel }),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    const created = await app.request('/api/nodes', {
+      method: 'POST',
+      headers: alice,
+      body: JSON.stringify({ label: '<img src=x onerror=alert(1)>' }),
+    });
+    expect(created.status).toBe(201);
+    expect(created.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('rejects rotate-token with 402 when paidUntil is expired and parses include_wallet strictly', async () => {
+    const { app, repo } = setup({ existingBackupPaths: ['wallet.receipts'] });
+    const alice = { Authorization: 'Bearer token-alice' };
+
+    const createRes = await app.request('/api/nodes', { method: 'POST', headers: alice });
+    const { nodeId } = (await createRes.json()) as { nodeId: string };
+
+    // Strict include_wallet parsing
+    expect((await app.request(`/api/nodes/${nodeId}/backup?include_wallet=true`, { headers: alice })).headers.get('x-noid-backup-includes-wallet')).toBe('true');
+    expect((await app.request(`/api/nodes/${nodeId}/backup?include_wallet=false`, { headers: alice })).headers.get('x-noid-backup-includes-wallet')).toBe('false');
+    expect((await app.request(`/api/nodes/${nodeId}/backup?include_wallet=0`, { headers: alice })).headers.get('x-noid-backup-includes-wallet')).toBe('false');
+    expect((await app.request(`/api/nodes/${nodeId}/backup?include_wallet=1`, { headers: alice })).headers.get('x-noid-backup-includes-wallet')).toBe('true');
+    expect((await app.request(`/api/nodes/${nodeId}/backup?include_wallet=yes`, { headers: alice })).status).toBe(400);
+
+    // Expired paidUntil rejects rotate-token with 402
+    await repo.updateStatus(nodeId, 'active', { paidUntil: '2026-01-01T00:00:00.000Z' });
+    const rotateRes = await app.request(`/api/nodes/${nodeId}/rotate-token`, {
+      method: 'POST',
+      headers: alice,
+    });
+    expect(rotateRes.status).toBe(402);
+  });
+
+  it('rejects non-UUID and encoded traversal :id params with 404 before calling repo.findById', async () => {
+    const { app, repo } = setup();
+    const findByIdSpy = vi.spyOn(repo, 'findById');
+    const alice = { Authorization: 'Bearer token-alice' };
+
+    for (const badId of ['%2e%2e%2faccount', '..%2faccount', 'not-a-uuid']) {
+      for (const req of [
+        { path: `/api/nodes/${badId}/status`, method: 'GET' },
+        { path: `/api/nodes/${badId}/logs`, method: 'GET' },
+        { path: `/api/nodes/${badId}/backup`, method: 'GET' },
+        { path: `/api/nodes/${badId}/rotate-token`, method: 'POST' },
+        { path: `/api/nodes/${badId}/origins`, method: 'PATCH' },
+        { path: `/api/nodes/${badId}`, method: 'DELETE' },
+      ]) {
+        const res = await app.request(req.path, { method: req.method, headers: alice });
+        expect(res.status, `expected 404 for ${req.method} ${req.path}`).toBe(404);
+        expect(await res.json()).toEqual({ error: 'Node not found' });
+      }
+    }
+    expect(findByIdSpy).not.toHaveBeenCalled();
+  });
+
+  it('updates and clears node allowedOrigins via PATCH /api/nodes/:id/origins with validation and ownership checks', async () => {
+    const { app, repo } = setup();
+    const alice = { Authorization: 'Bearer token-alice', 'Content-Type': 'application/json' };
+    const bob = { Authorization: 'Bearer token-bob', 'Content-Type': 'application/json' };
+
+    const createRes = await app.request('/api/nodes', { method: 'POST', headers: alice });
+    const { nodeId } = (await createRes.json()) as { nodeId: string };
+
+    // Initial summary includes allowedOrigins: []
+    const currentInitial = (await (
+      await app.request('/api/nodes/current', { headers: alice })
+    ).json()) as { node: { allowedOrigins: string[] } };
+    expect(currentInitial.node.allowedOrigins).toEqual([]);
+
+    // Unauthenticated & cross-tenant rejected
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/origins`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ allowedOrigins: ['https://dapp.example'] }),
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/origins`, {
+          method: 'PATCH',
+          headers: bob,
+          body: JSON.stringify({ allowedOrigins: ['https://dapp.example'] }),
+        })
+      ).status,
+    ).toBe(404);
+
+    // Invalid payloads rejected with 400
+    for (const badBody of [
+      '{bad',
+      '[]',
+      JSON.stringify({}),
+      JSON.stringify({ allowedOrigins: ['*'] }),
+      JSON.stringify({ allowedOrigins: ['https://dapp.example/'] }),
+      JSON.stringify({ allowedOrigins: ['https://dapp.example/path'] }),
+      JSON.stringify({ allowedOrigins: 'https://dapp.example' }),
+    ]) {
+      const badRes = await app.request(`/api/nodes/${nodeId}/origins`, {
+        method: 'PATCH',
+        headers: alice,
+        body: badBody,
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Valid update normalizes host casing and persists
+    const patchRes = await app.request(`/api/nodes/${nodeId}/origins`, {
+      method: 'PATCH',
+      headers: alice,
+      body: JSON.stringify({ allowedOrigins: ['https://DAPP.example'] }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.headers.get('cache-control')).toBe('no-store');
+    const patched = (await patchRes.json()) as { node: { nodeId: string; allowedOrigins: string[] } };
+    expect(patched.node.nodeId).toBe(nodeId);
+    expect(patched.node.allowedOrigins).toEqual(['https://dapp.example']);
+    expect((await repo.findById(nodeId))?.allowedOrigins).toEqual(['https://dapp.example']);
+
+    // Clearing back to empty array allows any origin
+    const clearRes = await app.request(`/api/nodes/${nodeId}/origins`, {
+      method: 'PATCH',
+      headers: alice,
+      body: JSON.stringify({ allowedOrigins: [] }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(((await clearRes.json()) as { node: { allowedOrigins: string[] } }).node.allowedOrigins).toEqual([]);
+
+    // Deleted node returns 404
+    await repo.markDeleted(nodeId);
+    expect(
+      (
+        await app.request(`/api/nodes/${nodeId}/origins`, {
+          method: 'PATCH',
+          headers: alice,
+          body: JSON.stringify({ allowedOrigins: [] }),
+        })
+      ).status,
+    ).toBe(404);
   });
 });

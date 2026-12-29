@@ -1,6 +1,6 @@
-# 01
+# Pylon
 
-**01** is a standalone multi-tenant node-as-a-service (NaaS) platform for [Parano1d](https://github.com/ignotusnemo/parano1d) (`v2.1.0`). Each user gets one dedicated single-tenant container (`1 vCPU`, `2 GiB RAM`, zero published host ports) behind a CORS-enabled JSON-RPC gateway with per-node bearer authentication.
+**Pylon** is a standalone multi-tenant node-as-a-service (NaaS) platform for [Parano1d](https://github.com/ignotusnemo/parano1d) (`v2.1.0`). Each user gets one dedicated single-tenant container (`1 vCPU`, `2 GiB RAM`, zero published host ports) behind a CORS-enabled JSON-RPC gateway with per-node bearer authentication.
 
 ## Architecture and security model
 
@@ -24,11 +24,13 @@ Tenant containers publish no host ports. Only Caddy binds `80/tcp`, `443/tcp`, a
 
 Inside each tenant container, `parano1d` binds RPC to `127.0.0.1:9601` and `socat` forwards `0.0.0.0:9602` on `noid-cloud-net` so the control plane can reach `<container-ip>:9602`. The `noid-cloud-net` bridge is non-internal so real `parano1d` nodes keep outbound P2P connectivity on port `9600`.
 
+Cold-booting or unsealing a real `parano1d v2.1.0` container takes roughly **46–47s locally** (expect **60–90s on a VPS**) before `127.0.0.1:9601` starts serving RPC. Because `entrypoint.sh` starts `socat` immediately alongside `parano1d`, TCP-only connect probes against `:9602` succeed prematurely and are **invalid** readiness checks — callers must poll HTTP JSON-RPC (e.g. `paranoid_getContractProtocol`) instead.
+
 Before allowing node creation, the control plane runs `parano1d --check-hardware` and waits for `NODE READY` on stdout (`SSE4.1` and `PCLMULQDQ` on x86-64, or `NEON` and `PMULL` on ARM64).
 
 ### Auth and database
 
-Production uses Supabase Auth (email/password plus Google and GitHub OAuth) and Supabase Postgres defined in [`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql):
+Production uses Supabase Auth (email/password plus Google and GitHub OAuth) and Supabase Postgres defined in [`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql), [`supabase/migrations/002_shared_api_keys.sql`](supabase/migrations/002_shared_api_keys.sql), and [`supabase/migrations/003_rpc_allowed_origins.sql`](supabase/migrations/003_rpc_allowed_origins.sql):
 
 - `public.nodes`, `public.node_metrics`, and `public.billing_events` enable Row Level Security (RLS). Read policies use `to authenticated` with `(select auth.uid())`, and `anon` / `public` have no access.
 - Column-level grants withhold `container_id`, `volume_name`, `internal_host`, `token_hash`, and `encrypted_meta` from client roles. All writes go through the control plane using `service_role`.
@@ -51,7 +53,7 @@ Nodes move through three main lifecycle states (after initial `provisioning`):
 
 1. `active`: container running, `/rpc/:nodeId` accepts requests with the per-node RPC bearer token, `paid_until` tracks the end of the current paid period (`PAID_PERIOD_DAYS=30`).
 2. `suspended`: container stopped, `/rpc/:nodeId` returns HTTP `402` (`Node suspended: payment required`) after verifying the bearer token, wallet and P2P keys are sealed on disk, and backups stay available.
-3. `deleted`: after `SUSPENDED_GRACE_DAYS=7` in `suspended` (or on user termination), the container and Docker volume are removed and `/rpc/:nodeId` returns `404`.
+3. `deleted`: after `SUSPENDED_GRACE_DAYS=7` in `suspended` (or on user termination), the container and Docker volume are removed and `/rpc/:nodeId` returns uniform HTTP `401` (`-32091`).
 
 ### RPC gateway
 
@@ -72,12 +74,28 @@ Blocked JSON-RPC methods:
 | Process control (2) | `stop`, `paranoid_stop` |
 | Mining (4) | `getBlockTemplate`, `submitBlock`, `paranoid_getBlockTemplate`, `paranoid_submitBlock` |
 
+Pylon gateway JSON-RPC error codes (`PYLON_RPC_ERROR_CODES`, disjoint from upstream `parano1d` / `noid_rpc` codes `-32000..-32003`, `-32011`, and `-32041`, which pass through verbatim):
+
+| Code | Constant | HTTP Status | Meaning |
+| :--- | :--- | :--- | :--- |
+| `-32091` | `UNAUTHORIZED` | `401` | Missing, invalid, or revoked bearer token / API key, or unknown/deleted node. |
+| `-32092` | `PAYMENT_REQUIRED` | `402` | Node is `suspended` or past `paid_until`. |
+| `-32093` | `FORBIDDEN_METHOD` | `403` | Blocked or non-allowlisted JSON-RPC method (single or batch). |
+| `-32094` | `ORIGIN_DENIED` | `403` | Missing or disallowed `Origin` header for the key or gateway CORS policy. |
+| `-32095` | `PAYLOAD_TOO_LARGE` | `413` | Request body exceeds `2,237,632` bytes. |
+| `-32096` | `RATE_LIMITED` | `429` | Rate limit exceeded. |
+| `-32097` | `NODE_UNAVAILABLE` | `503` | Node is inactive/provisioning, `internalHost` is missing/unsafe, or no healthy shared pool nodes are available. |
+| `-32098` | `UPSTREAM_ERROR` | `502` | Upstream fetch failure, redirect, oversized/stream error, or invalid UTF-8 response. |
+| `-32099` | `UPSTREAM_TIMEOUT` | `504` | Upstream RPC request timed out. |
+
+Standard JSON-RPC 2.0 protocol error codes (`JSON_RPC_ERROR_CODES`: `-32700`, `-32600`, `-32601`, `-32602`, `-32603`) remain unchanged.
+
 ### API surface
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
 | `GET /health` | None | Control-plane health, database status, hardware check result, and active capacity. |
-| `GET /api/config` | None | Public runtime config (`authMode`, `supabaseUrl`, `supabaseAnonKey`, `suspendedGraceDays`, `planSpec`, `mockMode`). Never returns secrets. |
+| `GET /api/config` | None | Public runtime config (`authMode`, `supabaseUrl`, `supabaseAnonKey`, `suspendedGraceDays`, `planSpec`). Never returns secrets. |
 | `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout` | None / local session | Local test auth routes. Returns `404` when `AUTH_MODE=supabase`. |
 | `GET /api/account` | User JWT | Returns `{ user, node, billingEvents }` using a safe public node summary. |
 | `GET /api/nodes/current` | User JWT | Returns the caller's live node summary or `null`. |
@@ -113,12 +131,14 @@ The static SvelteKit console (`apps/web`) includes `/login`, `/register`, and a 
 │   └── web/                     # SvelteKit 5 + Tailwind v4 console (static adapter)
 ├── deploy/                      # Production Dockerfile, Caddyfile, Compose file, .env.example, GCP setup script
 ├── docker/
-│   └── parano1d-node/           # Real parano1d v2.1.0 image and lightweight mock node image
+│   └── parano1d-node/           # Real parano1d v2.1.0 image and entrypoint
 ├── packages/
 │   └── shared/                  # Shared TypeScript types, RPC denylist, validation, constants
 ├── supabase/
 │   └── migrations/
-│       └── 001_init.sql         # Postgres schema, partial unique index, RLS policies, column grants
+│       ├── 001_init.sql                # Postgres schema, partial unique index, RLS policies, column grants
+│       ├── 002_shared_api_keys.sql     # Shared-pool API keys table & policies
+│       └── 003_rpc_allowed_origins.sql # Per-key / per-node RPC allowed origins column
 └── tests/
     └── e2e/                     # Playwright end-to-end suite
 ```
@@ -136,15 +156,9 @@ pnpm -r typecheck
 pnpm -r test
 ```
 
-### Build the Parano1d images
+### Build the Parano1d image
 
-The mock image mirrors `parano1d v2.1.0` RPC behavior for local dev and CI (JSON-RPC batches, contract/wallet/native-intent RPCs, non-destructive stubs for blocked methods, stub `parano1d-cli`, and seeded files under `/data`):
-
-```bash
-docker build -f docker/parano1d-node/Dockerfile.mock -t noid-cloud/parano1d-node:mock docker/parano1d-node
-```
-
-The real `parano1d` `v2.1.0` image downloads the x86-64 release binary and verifies it against `SHA256SUMS`:
+The `parano1d` `v2.1.0` image downloads the x86-64 release binary and verifies it against `SHA256SUMS`:
 
 ```bash
 docker build -t noid-cloud/parano1d-node:local docker/parano1d-node
@@ -152,13 +166,13 @@ docker run --rm --entrypoint parano1d noid-cloud/parano1d-node:local --check-har
 # Expected final line: NODE READY
 ```
 
-### Run locally in `local-test` mock mode
+### Run locally in `local-test` mode
 
-After `pnpm -r build`, start the control plane with the built dashboard:
+After `pnpm -r build`, build the real `parano1d` `v2.1.0` image above (startup runs `parano1d --check-hardware` and fails closed without `NODE READY`), then start the control plane with the built dashboard:
 
 ```bash
 AUTH_MODE=local-test \
-PARANO1D_MOCK=1 \
+PARANO1D_IMAGE=noid-cloud/parano1d-node:local \
 ENCRYPTION_MASTER_KEY="$(openssl rand -base64 32)" \
 ADMIN_API_KEY="$(openssl rand -base64 32)" \
 STATIC_DIR=apps/web/build \
@@ -171,16 +185,20 @@ Open `http://127.0.0.1:8080` and register an account. For frontend hot reload, r
 
 ### End-to-end tests
 
-The Playwright suite boots the control plane in `AUTH_MODE=local-test` and `PARANO1D_MOCK=1`, registers a user, deploys a dedicated node, checks isolation, single-node enforcement, RPC denylist/batch/u64 preservation, wallet and backup exports, playground, logs/metrics, token rotation, admin suspend with key sealing and in-memory suspended backup decryption, admin reactivate, and Danger Zone termination:
+The Playwright suite runs in `AUTH_MODE=local-test` against an ephemeral in-memory `parano1d v2.1.0` JSON-RPC stub for offline shared-pool `/v1/rpc`, auth, API key, allowed-origin, and Playground coverage. Dedicated Node Docker lifecycle specs (real container logs, backup exports, suspension/reactivation, and termination) are opt-in and gated behind `E2E_REAL_NODE_IMAGE`:
 
 ```bash
+# Offline specs (in-memory v2.1.0 RPC stub; skips real Docker Dedicated Node specs)
 pnpm test:e2e
+
+# Include real Docker Dedicated Node lifecycle specs
+E2E_REAL_NODE_IMAGE=noid-cloud/parano1d-node:local pnpm test:e2e
 ```
 
 ## Connecting Clause IDE
 
 1. Add your Clause IDE origin to `ALLOWED_ORIGINS` without a trailing slash (for example `https://clause.example.com`).
-2. Sign in to **01**, deploy a dedicated node, and copy the RPC URL and bearer token from **Overview & Connect** (tokens are stored hash-only; rotate if you open a new browser session).
+2. Sign in to **Pylon**, deploy a dedicated node, and copy the RPC URL and bearer token from **Overview & Connect** (tokens are stored hash-only; rotate if you open a new browser session).
 3. Configure Clause with `<rpcUrl>` and header `Authorization: Bearer <token>`.
 
 ```bash
@@ -206,25 +224,29 @@ curl -sS -X POST "${RPC_URL}" \
 | `HOST` / `PORT` | `0.0.0.0` / `8080` | Control-plane bind address and port. |
 | `DATABASE_PATH` | `./data/noid-cloud.db` | SQLite file path used in `local-test` mode. |
 | `STATIC_DIR` | unset | Path to built dashboard (`apps/web/build`). |
-| `ALLOWED_ORIGINS` | `http://127.0.0.1:5173,http://127.0.0.1:8787` | Comma-separated CORS origins (no trailing slashes). |
+| `ALLOWED_ORIGINS` | `http://127.0.0.1:5173,http://127.0.0.1:8787,http://127.0.0.1:4173` | Comma-separated CORS origins (no trailing slashes). |
 | `PUBLIC_BASE_URL` | unset | Public base URL used in returned `rpcUrl` values. |
 | `ADMIN_API_KEY` | unset | Bearer token required on `/api/admin/nodes/:id/{extend,suspend}` (`503` if unset). |
 | `TRUST_PROXY` | `false` | Trust proxy forwarding headers behind Caddy. |
+| `TRUSTED_PROXY_HOPS` | unset | Optional number of trusted reverse-proxy hops (`1..20`) when `TRUST_PROXY=true`. |
 | `DOCKER_NETWORK` | `noid-cloud-net` | Non-internal bridge network shared with tenant containers. |
-| `PARANO1D_IMAGE` | `noid-cloud/parano1d-node:local` | Real `parano1d` container image tag. |
-| `PARANO1D_MOCK` / `PARANO1D_MOCK_IMAGE` | `false` / `noid-cloud/parano1d-node:mock` | Enable mock mode and override the mock image tag. |
-| `PARANO1D_NETWORK` | `mainnet` | Network flag passed to `parano1d`. |
+| `PARANO1D_IMAGE` | `noid-cloud/parano1d-node:local` | Real `parano1d` container image tag (`:local` default in code/local dev; `deploy/docker-compose.prod.yml` defaults to `noid-cloud/parano1d-node:v2.1.0`). |
+| `PARANO1D_NETWORK` | `mainnet` | Network validated by `docker/parano1d-node/entrypoint.sh` (`parano1d v2.1.0` has no `--network` flag and rejects values other than `mainnet`). |
 | `MAX_CONCURRENT_NODES` | `5` | Maximum concurrent active tenant containers. |
-| `RPC_UPSTREAM_TIMEOUT_MS` | `30000` | Upstream RPC timeout in milliseconds. |
+| `SHARED_POOL_SIZE` | `1` | Shared RPC pool container count (`1` default in code; `2` in `deploy/docker-compose.prod.yml`). |
+| `SHARED_POOL_URLS` | unset | Optional comma-separated internal HTTP/HTTPS URLs for externally managed shared pool nodes. |
+| `SHARED_POOL_POLL_INTERVAL_MS` | `12000` | Shared pool health/block poll interval in milliseconds (`1000..120000`). |
+| `RPC_GATEWAY_PORT` | `9602` | In-container `socat` forwarder port exposed on `DOCKER_NETWORK`. |
+| `RPC_UPSTREAM_TIMEOUT_MS` | `30000` | Upstream RPC timeout in milliseconds (`1000..300000`); wired in `deploy/docker-compose.prod.yml`. |
 | `RPC_RATE_LIMIT_PER_MIN` | `120` | Rate limit on `/rpc/:nodeId`. |
 | `API_NODES_RATE_LIMIT_PER_MIN` | `30` | Rate limit on `/api/nodes*`. |
 | `API_CREATE_NODE_RATE_LIMIT_PER_HOUR` | `5` | Rate limit on `POST /api/nodes`. |
 
 ## Deploying to Google Cloud Compute Engine with Caddy
 
-### 1. Apply the Supabase migration
+### 1. Apply the Supabase migrations
 
-In your Supabase project, apply [`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql) before starting the stack. Enable Google and/or GitHub OAuth providers if you want social sign-in alongside email and password.
+In your Supabase project, apply [`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql), [`supabase/migrations/002_shared_api_keys.sql`](supabase/migrations/002_shared_api_keys.sql), and [`supabase/migrations/003_rpc_allowed_origins.sql`](supabase/migrations/003_rpc_allowed_origins.sql) in order before starting the stack. Enable Google and/or GitHub OAuth providers if you want social sign-in alongside email and password.
 
 ### 2. Create the VM and firewall rule
 

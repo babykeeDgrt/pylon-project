@@ -2,12 +2,14 @@ import { Hono } from 'hono';
 import { isPlainObject } from '@noid-cloud/shared';
 import type { AppConfig } from '../config.js';
 import { createAdminAuthMiddleware } from '../middleware/auth.js';
+import { MAX_CONTROL_PLANE_BODY_BYTES, readBoundedBodyText } from '../middleware/body.js';
 import { createCorsMiddleware } from '../middleware/cors.js';
 import {
   InvalidNodeInputError,
   NodeNotFoundError,
   type NodeProvisionerService,
 } from '../provisioner/service.js';
+import { isUuid } from '../security/ids.js';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -37,12 +39,22 @@ export function createAdminRoute(deps: AdminRouteDeps): Hono {
   router.use('/api/admin/*', corsMiddleware, adminAuth);
 
   router.post('/api/admin/nodes/:id/extend', async (c) => {
-    let rawBody = '';
-    try {
-      rawBody = await c.req.text();
-    } catch {
+    const nodeId = c.req.param('id');
+    if (!isUuid(nodeId)) {
+      return c.json({ error: 'Node not found' }, 404);
+    }
+
+    const bodyRead = await readBoundedBodyText(c, MAX_CONTROL_PLANE_BODY_BYTES);
+    if (!bodyRead.ok) {
+      if (bodyRead.reason === 'too_large') {
+        return c.json(
+          { error: `Request body exceeds ${MAX_CONTROL_PLANE_BODY_BYTES} bytes` },
+          413,
+        );
+      }
       return c.json({ error: 'Failed to read request body' }, 400);
     }
+    const rawBody = bodyRead.text;
 
     let extendMs = deps.config.paidPeriodDays * DAY_MS;
 
@@ -61,7 +73,7 @@ export function createAdminRoute(deps: AdminRouteDeps): Hono {
       const hasHours = parsed.hours !== undefined;
 
       if (hasDays || hasHours) {
-        let totalMs = 0;
+        let totalHours = 0;
 
         if (hasDays) {
           if (
@@ -75,7 +87,7 @@ export function createAdminRoute(deps: AdminRouteDeps): Hono {
               400,
             );
           }
-          totalMs += parsed.days * DAY_MS;
+          totalHours += parsed.days * 24;
         }
 
         if (hasHours) {
@@ -90,15 +102,22 @@ export function createAdminRoute(deps: AdminRouteDeps): Hono {
               400,
             );
           }
-          totalMs += parsed.hours * HOUR_MS;
+          totalHours += parsed.hours;
         }
 
-        extendMs = totalMs;
+        if (!Number.isFinite(totalHours) || totalHours > MAX_EXTEND_HOURS) {
+          return c.json(
+            { error: `combined extension must be <= ${MAX_EXTEND_HOURS} hours` },
+            400,
+          );
+        }
+
+        extendMs = totalHours * HOUR_MS;
       }
     }
 
     try {
-      const result = await deps.provisioner.extendAndReactivateNode(c.req.param('id'), extendMs);
+      const result = await deps.provisioner.extendAndReactivateNode(nodeId, extendMs);
       return c.json(result, 200);
     } catch (err) {
       if (err instanceof NodeNotFoundError) {
@@ -112,8 +131,13 @@ export function createAdminRoute(deps: AdminRouteDeps): Hono {
   });
 
   router.post('/api/admin/nodes/:id/suspend', async (c) => {
+    const nodeId = c.req.param('id');
+    if (!isUuid(nodeId)) {
+      return c.json({ error: 'Node not found' }, 404);
+    }
+
     try {
-      const result = await deps.provisioner.suspendNode(c.req.param('id'), {
+      const result = await deps.provisioner.suspendNode(nodeId, {
         reason: 'admin_suspend',
         forceNow: true,
       });

@@ -30,9 +30,6 @@ function isValidPublicConfig(value: unknown): value is PublicConfigResponse {
 	if (typeof record.suspendedGraceDays !== 'number' || !Number.isFinite(record.suspendedGraceDays)) {
 		return false;
 	}
-	if (typeof record.mockMode !== 'boolean') {
-		return false;
-	}
 	const planSpec = record.planSpec;
 	if (typeof planSpec !== 'object' || planSpec === null || Array.isArray(planSpec)) {
 		return false;

@@ -10,14 +10,73 @@ export type AuthVariables = {
 
 export type UserTokenVerifier = (token: string) => Promise<AccountUser | null>;
 
+const DEFAULT_TOKEN_CACHE_TTL_MS = 30_000;
+const MAX_TOKEN_CACHE_ENTRIES = 1_000;
+
+/**
+ * Thrown when the upstream auth provider (Supabase Auth) is temporarily unreachable,
+ * rate-limited, or returning 5xx. Middleware maps this to HTTP `503` instead of `401`
+ * so transient outages never force users to log out of the dashboard.
+ */
+export class AuthServiceUnavailableError extends Error {
+  constructor(message = 'Authentication service temporarily unavailable') {
+    super(message);
+    this.name = 'AuthServiceUnavailableError';
+  }
+}
+
 export interface SupabaseTokenVerifierOptions {
   supabaseUrl: string;
   supabaseAnonKey: string;
+  /** Short-lived positive verification cache TTL in ms (default `30_000`; `0` disables caching). */
+  cacheTtlMs?: number;
+  now?: () => number;
+}
+
+interface CachedUserEntry {
+  user: AccountUser;
+  expiresAtMs: number;
+}
+
+function isTransientSupabaseAuthError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const record = error as { name?: unknown; status?: unknown };
+  if (record.name === 'AuthRetryableFetchError') {
+    return true;
+  }
+  if (typeof record.status === 'number') {
+    return record.status === 0 || record.status === 429 || record.status >= 500;
+  }
+  return false;
+}
+
+function readJwtExpMs(token: string): number | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      exp?: unknown;
+    };
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp)
+      ? payload.exp * 1_000
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Verifies Supabase user access tokens remotely via `supabase.auth.getUser(token)`.
  * Never performs unverified JWT decoding and never reads `user_metadata` for authz.
+ *
+ * - Caches only positively verified tokens briefly (keyed by SHA-256 hash, bounded by `exp`)
+ *   to avoid hammering Supabase on every dashboard poll.
+ * - Throws `AuthServiceUnavailableError` on transient network/5xx/429 errors so callers
+ *   receive HTTP `503` instead of a spurious `401` forced logout.
  */
 export function createSupabaseTokenVerifier(
   options: SupabaseTokenVerifierOptions,
@@ -28,22 +87,74 @@ export function createSupabaseTokenVerifier(
       autoRefreshToken: false,
     },
   });
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_TOKEN_CACHE_TTL_MS;
+  const now = options.now ?? Date.now;
+  const cache = new Map<string, CachedUserEntry>();
+
+  const pruneCache = (nowMs: number): void => {
+    for (const [key, entry] of cache) {
+      if (entry.expiresAtMs <= nowMs) {
+        cache.delete(key);
+      }
+    }
+    while (cache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      cache.delete(oldestKey);
+    }
+  };
 
   return async (token: string): Promise<AccountUser | null> => {
     if (token.length === 0) {
       return null;
     }
+
+    const cacheKey = cacheTtlMs > 0 ? hashToken(token) : null;
+    if (cacheKey !== null) {
+      const nowMs = now();
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAtMs > nowMs) {
+          return cached.user;
+        }
+        cache.delete(cacheKey);
+      }
+    }
+
     try {
       const { data, error } = await supabase.auth.getUser(token);
-      if (error || !data?.user?.id) {
+      if (error) {
+        if (isTransientSupabaseAuthError(error)) {
+          throw new AuthServiceUnavailableError();
+        }
         return null;
       }
-      return {
+      if (!data?.user?.id) {
+        return null;
+      }
+      const user: AccountUser = {
         id: data.user.id,
         email: data.user.email ?? null,
       };
-    } catch {
-      return null;
+      if (cacheKey !== null) {
+        const nowMs = now();
+        const expMs = readJwtExpMs(token);
+        const upperBoundMs = expMs !== null ? Math.min(nowMs + cacheTtlMs, expMs) : nowMs + cacheTtlMs;
+        if (upperBoundMs > nowMs) {
+          if (cache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+            pruneCache(nowMs);
+          }
+          cache.set(cacheKey, { user, expiresAtMs: upperBoundMs });
+        }
+      }
+      return user;
+    } catch (err) {
+      if (err instanceof AuthServiceUnavailableError) {
+        throw err;
+      }
+      throw new AuthServiceUnavailableError();
     }
   };
 }
@@ -78,7 +189,10 @@ export function createUserAuthMiddleware(
     let user: AccountUser | null = null;
     try {
       user = await verifyTokenFn(token);
-    } catch {
+    } catch (err) {
+      if (err instanceof AuthServiceUnavailableError) {
+        return c.json({ error: err.message }, 503);
+      }
       user = null;
     }
 

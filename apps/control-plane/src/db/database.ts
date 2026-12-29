@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     CHECK (status IN ('provisioning', 'active', 'suspended', 'deleted')),
   plan TEXT NOT NULL DEFAULT 'dedicated'
     CHECK (plan IN ('dedicated', 'sandbox')),
+  allowed_origins TEXT NOT NULL DEFAULT '[]',
   paid_until TEXT NOT NULL,
   suspended_at TEXT,
   encrypted_meta TEXT,
@@ -70,10 +71,42 @@ CREATE TABLE IF NOT EXISTS local_sessions (
 
 CREATE INDEX IF NOT EXISTS local_sessions_user_id_idx
   ON local_sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS shared_api_keys (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  label TEXT NOT NULL CHECK (length(trim(label)) BETWEEN 1 AND 80),
+  key_prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  rate_limit_rpm INTEGER NOT NULL DEFAULT 120 CHECK (rate_limit_rpm > 0),
+  allowed_origins TEXT NOT NULL DEFAULT '[]',
+  last_used_at TEXT,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS shared_api_keys_user_created_idx
+  ON shared_api_keys (user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS shared_api_keys_active_hash_idx
+  ON shared_api_keys (key_hash)
+  WHERE revoked_at IS NULL;
 `;
 
 function isInMemoryPath(databasePath: string): boolean {
   return databasePath === ':memory:' || databasePath.startsWith('file::memory:');
+}
+
+function ensureColumn(
+  db: DatabaseSync,
+  table: 'nodes' | 'shared_api_keys',
+  column: string,
+  definition: string,
+): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!columns.some((col) => col.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }
 
 /**
@@ -81,6 +114,8 @@ function isInMemoryPath(databasePath: string): boolean {
  */
 export function migrateSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_SQL);
+  ensureColumn(db, 'nodes', 'allowed_origins', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'shared_api_keys', 'allowed_origins', "TEXT NOT NULL DEFAULT '[]'");
 }
 
 /**

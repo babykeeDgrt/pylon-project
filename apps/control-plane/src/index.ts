@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { Server as HttpServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -7,8 +8,11 @@ import { loadConfig, type AppConfig } from './config.js';
 import {
   LocalAuthStore,
   createSqliteNodesRepository,
+  createSqliteSharedApiKeysRepository,
   createSupabaseNodesRepository,
+  createSupabaseSharedApiKeysRepository,
   type NodesStore,
+  type SharedApiKeysStore,
 } from './db/index.js';
 import {
   createLocalTokenVerifier,
@@ -23,10 +27,18 @@ import {
   type LifecycleWorker,
 } from './provisioner/index.js';
 import { checkHardware, createCipher, type HardwareCheckResult } from './security/index.js';
+import { createSharedPoolManager, type SharedPoolManager } from './shared-pool/index.js';
+
+export const HTTP_SERVER_TIMEOUT_MS = 0;
+export const HTTP_SERVER_REQUEST_TIMEOUT_MS = 300_000;
+export const HTTP_SERVER_KEEP_ALIVE_TIMEOUT_MS = 65_000;
+export const HTTP_SERVER_HEADERS_TIMEOUT_MS = 66_000;
 
 export interface StartedServer {
   config: AppConfig;
   repo: NodesStore;
+  sharedKeysRepo: SharedApiKeysStore;
+  sharedPool: SharedPoolManager;
   lifecycleWorker: LifecycleWorker;
   hardwareCheck: HardwareCheckResult;
   close: () => Promise<void>;
@@ -42,17 +54,14 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
 
   const hardwareCheck = await checkHardware({
     image: config.parano1dImage,
-    mock: config.parano1dMock,
   });
 
-  if (hardwareCheck.status === 'skipped_mock') {
-    console.warn(`[noid-cloud] ${hardwareCheck.message}`);
-  } else if (hardwareCheck.supported) {
-    console.info(`[noid-cloud] ${hardwareCheck.message}`);
+  if (hardwareCheck.supported) {
+    console.info(`[pylon] ${hardwareCheck.message}`);
   } else {
-    console.error(`[noid-cloud] FATAL: ${hardwareCheck.message}`);
+    console.error(`[pylon] FATAL: ${hardwareCheck.message}`);
     if (hardwareCheck.stderr) {
-      console.error(`[noid-cloud] stderr: ${hardwareCheck.stderr.trim()}`);
+      console.error(`[pylon] stderr: ${hardwareCheck.stderr.trim()}`);
     }
     throw new Error(`Unsupported hardware: ${hardwareCheck.message}`);
   }
@@ -60,6 +69,7 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
   const cipher = createCipher(config.encryptionMasterKey);
 
   let repo: NodesStore;
+  let sharedKeysRepo: SharedApiKeysStore;
   let localAuth: LocalAuthStore | undefined;
   let userAuth: ReturnType<typeof createUserAuthMiddleware>;
 
@@ -72,6 +82,10 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       serviceRoleKey: config.supabaseServiceRoleKey,
       cipher,
     });
+    sharedKeysRepo = createSupabaseSharedApiKeysRepository({
+      supabaseUrl: config.supabaseUrl,
+      serviceRoleKey: config.supabaseServiceRoleKey,
+    });
     userAuth = createUserAuthMiddleware(
       createSupabaseTokenVerifier({
         supabaseUrl: config.supabaseUrl,
@@ -81,15 +95,41 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
   } else {
     const sqlite = createSqliteNodesRepository(config.databasePath, cipher);
     repo = sqlite.repo;
+    sharedKeysRepo = createSqliteSharedApiKeysRepository(sqlite.db);
     localAuth = new LocalAuthStore(sqlite.db);
     userAuth = createUserAuthMiddleware(createLocalTokenVerifier(localAuth));
   }
 
   let lifecycleWorker: LifecycleWorker | null = null;
+  let sharedPool: SharedPoolManager | null = null;
 
   try {
     const docker = createDockerClient();
     const provisioner = createNodeProvisionerService({ config, repo, docker, cipher });
+    sharedPool = createSharedPoolManager({
+      sharedPoolUrls: config.sharedPoolUrls,
+      sharedPoolSize: config.sharedPoolSize,
+      pollIntervalMs: config.sharedPoolPollIntervalMs,
+      dockerNetwork: config.dockerNetwork,
+      parano1dImage: config.parano1dImage,
+      parano1dNetwork: config.parano1dNetwork,
+      nodeMemoryLimit: config.nodeMemoryLimit,
+      nodeCpuLimit: config.nodeCpuLimit,
+      rpcGatewayPort: config.rpcGatewayPort,
+      docker,
+    });
+    if (config.sharedPoolUrls.length === 0 && config.sharedPoolSize > 0) {
+      try {
+        await sharedPool.ensurePoolContainers();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[pylon] Shared pool container initialization failed (continuing startup): ${message}`,
+        );
+      }
+    }
+    sharedPool.start();
+
     lifecycleWorker = createLifecycleWorker({
       store: repo,
       suspendNode: (nodeId, opts) => provisioner.suspendNode(nodeId, opts),
@@ -101,7 +141,7 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
 
     const staticDir = config.staticDir ? resolve(config.staticDir) : undefined;
     if (staticDir && !existsSync(staticDir)) {
-      console.warn(`[noid-cloud] STATIC_DIR does not exist, static serving disabled: ${staticDir}`);
+      console.warn(`[pylon] STATIC_DIR does not exist, static serving disabled: ${staticDir}`);
     }
 
     const app = createFullApp({
@@ -110,6 +150,8 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       provisioner,
       userAuth,
       localAuth,
+      sharedKeysRepo,
+      sharedPool,
       hardwareCheck,
       staticDir,
       trustProxy: config.trustProxy,
@@ -130,12 +172,18 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       const onError = (err: Error) => {
         rejectServer(err);
       };
+      if (srv instanceof HttpServer) {
+        srv.timeout = HTTP_SERVER_TIMEOUT_MS;
+        srv.requestTimeout = HTTP_SERVER_REQUEST_TIMEOUT_MS;
+        srv.keepAliveTimeout = HTTP_SERVER_KEEP_ALIVE_TIMEOUT_MS;
+        srv.headersTimeout = HTTP_SERVER_HEADERS_TIMEOUT_MS;
+      }
       srv.once('error', onError);
     });
 
     console.info(
-      `[noid-cloud] Control plane listening on http://${config.host}:${config.port} ` +
-        `(authMode=${config.authMode}, mock=${config.parano1dMock}, maxNodes=${config.maxConcurrentNodes}, ` +
+      `[pylon] Control plane listening on http://${config.host}:${config.port} ` +
+        `(authMode=${config.authMode}, maxNodes=${config.maxConcurrentNodes}, ` +
         `graceDays=${config.suspendedGraceDays}, trustProxy=${config.trustProxy}, ` +
         `staticDir=${staticDir && existsSync(staticDir) ? staticDir : 'disabled'})`,
     );
@@ -147,6 +195,7 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       }
       closed = true;
       lifecycleWorker?.stop();
+      sharedPool?.stop();
       await new Promise<void>((resolveClose, rejectClose) => {
         server.close((err) => {
           if (err) {
@@ -156,12 +205,15 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
           }
         });
       });
+      sharedKeysRepo.close();
       repo.close();
     };
 
-    return { config, repo, lifecycleWorker, hardwareCheck, close };
+    return { config, repo, sharedKeysRepo, sharedPool, lifecycleWorker, hardwareCheck, close };
   } catch (err) {
     lifecycleWorker?.stop();
+    sharedPool?.stop();
+    sharedKeysRepo.close();
     repo.close();
     throw err;
   }
@@ -184,7 +236,7 @@ if (isMainModule()) {
       return;
     }
     shuttingDown = true;
-    console.info(`[noid-cloud] Received ${signal}, shutting down...`);
+    console.info(`[pylon] Received ${signal}, shutting down...`);
     if (!activeServer) {
       process.exit(0);
       return;
@@ -192,11 +244,11 @@ if (isMainModule()) {
     void activeServer
       .close()
       .then(() => {
-        console.info('[noid-cloud] Shutdown complete');
+        console.info('[pylon] Shutdown complete');
         process.exit(0);
       })
       .catch((err) => {
-        console.error('[noid-cloud] Error during shutdown:', err);
+        console.error('[pylon] Error during shutdown:', err);
         process.exit(1);
       });
   };
@@ -209,7 +261,7 @@ if (isMainModule()) {
       activeServer = started;
     })
     .catch((err) => {
-      console.error('[noid-cloud] Failed to start control plane:', err);
+      console.error('[pylon] Failed to start control plane:', err);
       process.exit(1);
     });
 }

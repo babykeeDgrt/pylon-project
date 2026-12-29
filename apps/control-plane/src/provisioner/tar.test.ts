@@ -415,4 +415,19 @@ describe('rewriteTarAndGzip', () => {
       true,
     );
   });
+
+  it('propagates abort() to destroy gzip and cancel the source stream immediately', async () => {
+    const onCancel = vi.fn();
+    const source = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise<void>(() => {});
+      },
+      cancel: onCancel,
+    });
+
+    const result = rewriteTarAndGzip(source);
+    result.abort();
+    await result.done;
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });

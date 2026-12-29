@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Ubuntu VM setup script for noid-cloud on Google Cloud Compute Engine.
+# Idempotent Ubuntu VM setup script for Pylon on Google Cloud Compute Engine.
 #
 # Example GCP provisioning (run from your workstation with gcloud):
 #   export GCP_PROJECT="your-gcp-project-id"
@@ -234,7 +234,7 @@ main() {
     err "  - ALLOWED_ORIGINS (recommended: your hosted Clause IDE origin)"
     err "  - ADMIN_API_KEY (recommended for /api/admin/*: openssl rand -base64 32)"
     if [[ "${auth_mode}" == "supabase" ]]; then
-      err "Before first boot, apply supabase/migrations/001_init.sql to your Supabase Postgres project."
+      err "Before first boot, apply supabase/migrations/{001_init.sql,002_shared_api_keys.sql,003_rpc_allowed_origins.sql} to your Supabase Postgres project."
     fi
     err "Then re-run: ${SCRIPT_DIR}/gcp-vm-setup.sh"
     exit 1
@@ -243,7 +243,7 @@ main() {
   if [[ "${auth_mode}" == "local-test" ]]; then
     log "WARNING: AUTH_MODE=local-test is intended for CI/E2E only. Use AUTH_MODE=supabase in production."
   elif [[ "${auth_mode}" == "supabase" ]]; then
-    log "Reminder: confirm supabase/migrations/001_init.sql has been applied to ${supabase_url} before first boot."
+    log "Reminder: confirm supabase/migrations/{001_init.sql,002_shared_api_keys.sql,003_rpc_allowed_origins.sql} have been applied to ${supabase_url} before first boot."
   fi
   if [[ -z "${allowed_origins}" || "${allowed_origins}" == *"clause.example.com"* ]]; then
     log "WARNING: ALLOWED_ORIGINS is empty or still uses a placeholder ('${allowed_origins}'). Update ${ENV_FILE} before connecting Clause."
@@ -252,7 +252,7 @@ main() {
     log "WARNING: ADMIN_API_KEY is unset. /api/admin/nodes/:id/{extend,suspend} will return HTTP 503 until configured."
   fi
 
-  log "Starting noid-cloud stack via Docker Compose..."
+  log "Starting Pylon stack via Docker Compose..."
   docker_cmd compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" up -d --build
 
   log "Stack status:"

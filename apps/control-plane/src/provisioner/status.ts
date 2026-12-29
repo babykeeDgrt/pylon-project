@@ -1,5 +1,11 @@
 import { isIPv6 } from 'node:net';
-import type { NodeRecord, NodeStatusResponse, NodeWalletInfo } from '@noid-cloud/shared';
+import {
+  MAX_RPC_BODY_BYTES,
+  type NodeRecord,
+  type NodeStatusResponse,
+  type NodeWalletInfo,
+} from '@noid-cloud/shared';
+import { isContentLengthTooLarge, readStreamWithLimit } from '../middleware/body.js';
 import { parseJsonLosslessU64, parseU64Field, type DockerClient } from './docker.js';
 
 const STATUS_RPC_TIMEOUT_MS = 5_000;
@@ -81,8 +87,22 @@ async function callInternalRpc(
     throw new Error(`Node RPC ${method} returned HTTP ${response.status}`);
   }
 
-  const rawText = await response.text();
-  const payload = parseJsonLosslessU64(rawText);
+  if (
+    isContentLengthTooLarge(
+      response.headers.get('content-length') ?? undefined,
+      MAX_RPC_BODY_BYTES,
+    )
+  ) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Node RPC ${method} response exceeds ${MAX_RPC_BODY_BYTES} bytes`);
+  }
+
+  const bodyRead = await readStreamWithLimit(response.body, MAX_RPC_BODY_BYTES);
+  if (!bodyRead.ok) {
+    throw new Error(`Failed to read Node RPC ${method} response (${bodyRead.reason})`);
+  }
+
+  const payload = parseJsonLosslessU64(bodyRead.text);
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
     throw new Error(`Invalid JSON-RPC response for ${method}`);
   }

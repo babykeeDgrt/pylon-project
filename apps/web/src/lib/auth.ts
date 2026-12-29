@@ -1,7 +1,7 @@
 import type { AccountUser, PublicConfigResponse } from '@noid-cloud/shared';
 import { ApiError, localLogin, localLogout, localRegister } from './api';
 import { fetchPublicConfig } from './config';
-import { clearActiveNodeSession } from './storage';
+import { clearActiveNodeSession, clearSharedApiKey } from './storage';
 import { getSupabaseClient } from './supabase';
 
 export const AUTH_SESSION_STORAGE_KEY = 'noid-cloud:auth-session';
@@ -342,17 +342,107 @@ export async function signInWithOAuth(
 	}
 }
 
+export type RefreshAuthResult =
+	| { status: 'refreshed'; config: PublicConfigResponse; session: StoredAuthSession }
+	| { status: 'transient_error' }
+	| { status: 'invalid' };
+
+let inFlightRefresh: Promise<RefreshAuthResult> | null = null;
+
+function isTransientAuthError(error: unknown): boolean {
+	if (typeof error !== 'object' || error === null) {
+		return false;
+	}
+	const record = error as { name?: unknown; status?: unknown };
+	if (record.name === 'AuthRetryableFetchError') {
+		return true;
+	}
+	if (typeof record.status === 'number') {
+		return record.status === 0 || record.status === 429 || record.status >= 500;
+	}
+	return false;
+}
+
+/**
+ * Attempts a single-flight session refresh before treating a `401` as a true logout.
+ * Distinguishes transient network/5xx errors from genuinely invalid/revoked sessions
+ * so brief outages or sleeping browser tabs never kick users out of the dashboard.
+ */
+export async function refreshAuthSession(options: AuthOptions = {}): Promise<RefreshAuthResult> {
+	if (inFlightRefresh) {
+		return inFlightRefresh;
+	}
+
+	const task = (async (): Promise<RefreshAuthResult> => {
+		let config: PublicConfigResponse;
+		try {
+			config = await resolveConfig(options);
+		} catch {
+			return { status: 'transient_error' };
+		}
+
+		if (config.authMode !== 'supabase') {
+			return { status: 'invalid' };
+		}
+
+		let client: ReturnType<typeof requireSupabase>;
+		try {
+			client = requireSupabase(config);
+		} catch {
+			return { status: 'invalid' };
+		}
+
+		try {
+			const { data, error } = await client.auth.refreshSession();
+			if (error) {
+				if (isTransientAuthError(error)) {
+					return { status: 'transient_error' };
+				}
+				return { status: 'invalid' };
+			}
+			if (!data.session || !data.user) {
+				return { status: 'invalid' };
+			}
+			return {
+				status: 'refreshed',
+				config,
+				session: {
+					accessToken: data.session.access_token,
+					user: {
+						id: data.user.id,
+						email: data.user.email ?? null
+					}
+				}
+			};
+		} catch {
+			return { status: 'transient_error' };
+		}
+	})();
+
+	inFlightRefresh = task;
+	try {
+		return await task;
+	} finally {
+		if (inFlightRefresh === task) {
+			inFlightRefresh = null;
+		}
+	}
+}
+
 /**
  * Signs out of the current session and clears tab-scoped RPC bearer secrets.
+ * Pass `scope: 'local'` when recovering from an expired session so other tabs/devices stay signed in.
  */
-export async function signOut(options: AuthOptions = {}): Promise<void> {
-	const config = await resolveConfig(options);
-
+export async function signOut(
+	options: AuthOptions & { scope?: 'global' | 'local' } = {}
+): Promise<void> {
 	try {
+		const config = await resolveConfig(options);
+
 		if (config.authMode === 'supabase') {
 			const client = getSupabaseClient(config);
 			if (client) {
-				await client.auth.signOut();
+				await client.auth.signOut(options.scope ? { scope: options.scope } : undefined);
 			}
 		} else {
 			const stored = loadLocalAuthSession();
@@ -370,5 +460,6 @@ export async function signOut(options: AuthOptions = {}): Promise<void> {
 	} finally {
 		clearLocalAuthSession();
 		clearActiveNodeSession();
+		clearSharedApiKey();
 	}
 }

@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { isValidU64String, toSafeU64String } from '@noid-cloud/shared';
+import { redactSecrets, stripAnsi } from '../security/redact.js';
 
 /**
  * Contract/receipt state paths archived by default backups.
@@ -15,12 +17,15 @@ export const BACKUP_STATE_PATHS = [
 ] as const;
 
 /**
- * Transient sync caches and lockfiles excluded from full backups (`?include_wallet=1`).
+ * Chain state DB, transient sync caches, and lockfiles excluded from full backups (`?include_wallet=1`).
+ * `mdbx.dat` is excluded because nodes resync chain state automatically via snapshot.
  */
 export const BACKUP_FULL_EXCLUDES = [
   './snapshot-header-staging',
   './snapshot-staging',
   './snapshot-exports',
+  'mdbx.dat',
+  './mdbx.dat',
   './mdbx.lck',
 ] as const;
 
@@ -76,7 +81,10 @@ export const DEFAULT_NODE_MEMORY_LIMIT = '2g';
 export const DEFAULT_NODE_CPU_LIMIT = '1';
 const MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
-const CLI_STATUS_TIMEOUT_MS = 5_000;
+export const DOCKER_LIFECYCLE_TIMEOUT_MS = 60_000;
+export const DOCKER_STOP_GRACE_SECONDS = 30;
+export const BACKUP_PREFLIGHT_TIMEOUT_MS = 15_000;
+export const CLI_STATUS_TIMEOUT_MS = 5_000;
 const CONTAINER_LOGS_TIMEOUT_MS = 10_000;
 const CONTAINER_LOGS_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const MIN_LOG_TAIL = 1;
@@ -106,6 +114,13 @@ export interface DockerExecBufferResult {
   stderr: Buffer;
 }
 
+export interface DockerSpawnOptions {
+  /** Exit codes treated as successful completion (defaults to `[0]`). */
+  allowedExitCodes?: readonly number[];
+  /** Optional callback invoked once when the spawned process is terminated or cancelled. */
+  onTerminate?: () => void;
+}
+
 export interface DockerSpawnResult {
   stream: ReadableStream<Uint8Array>;
   done: Promise<void>;
@@ -122,7 +137,7 @@ export interface DockerRunner {
     args: readonly string[],
     options?: DockerExecBufferOptions,
   ): Promise<DockerExecBufferResult>;
-  spawn(args: readonly string[]): DockerSpawnResult;
+  spawn(args: readonly string[], options?: DockerSpawnOptions): DockerSpawnResult;
 }
 
 export interface ContainerInspectInfo {
@@ -148,7 +163,6 @@ export interface RunNodeContainerOptions {
   networkName: string;
   image: string;
   parano1dNetwork: string;
-  mock?: boolean;
   memoryLimit?: string;
   cpuLimit?: string;
 }
@@ -202,14 +216,14 @@ function getErrorText(err: unknown): string {
   return String(err);
 }
 
-function isNotFoundError(err: unknown): boolean {
+export function isDockerContainerNotFoundError(err: unknown): boolean {
   const text = getErrorText(err).toLowerCase();
-  return (
-    text.includes('no such container') ||
-    text.includes('no such volume') ||
-    text.includes('no such object') ||
-    text.includes('not found')
-  );
+  return text.includes('no such container') || text.includes('no such object');
+}
+
+export function isDockerVolumeNotFoundError(err: unknown): boolean {
+  const text = getErrorText(err).toLowerCase();
+  return text.includes('no such volume');
 }
 
 function isAlreadyExistsError(err: unknown): boolean {
@@ -375,7 +389,8 @@ export const defaultDockerRunner: DockerRunner = {
     });
   },
 
-  spawn(args: readonly string[]): DockerSpawnResult {
+  spawn(args: readonly string[], options?: DockerSpawnOptions): DockerSpawnResult {
+    const allowedExitCodes = options?.allowedExitCodes ?? [0];
     const child = spawn('docker', [...args], {
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -405,7 +420,16 @@ export const defaultDockerRunner: DockerRunner = {
       stderrBytes += slice.byteLength;
     });
 
+    let terminateCalled = false;
     const terminate = (): void => {
+      if (!terminateCalled) {
+        terminateCalled = true;
+        try {
+          options?.onTerminate?.();
+        } catch {
+          // Best-effort cleanup hook must never throw during termination.
+        }
+      }
       if (child.exitCode !== null || child.signalCode !== null) {
         return;
       }
@@ -443,9 +467,17 @@ export const defaultDockerRunner: DockerRunner = {
           if (streamClosed || cancelled) {
             return;
           }
-          controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-            child.stdout.pause();
+          try {
+            const copy = new Uint8Array(chunk.byteLength);
+            copy.set(chunk);
+            controller.enqueue(copy);
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+              child.stdout.pause();
+            }
+          } catch {
+            // Stream closed or cancelled concurrently.
+            streamClosed = true;
+            terminate();
           }
         });
 
@@ -463,7 +495,17 @@ export const defaultDockerRunner: DockerRunner = {
             streamClosed = true;
             return;
           }
-          if (code === 0) {
+          if (code !== null && allowedExitCodes.includes(code)) {
+            if (code !== 0) {
+              const stderrText = redactSecrets(
+                stripAnsi(Buffer.concat(stderrChunks).toString('utf8')),
+              ).trim();
+              if (stderrText.length > 0) {
+                console.warn(
+                  `[docker] ${args[0] ?? ''} exited with allowed code ${code}: ${stderrText}`,
+                );
+              }
+            }
             if (!settled) {
               settled = true;
               resolveDone();
@@ -474,7 +516,9 @@ export const defaultDockerRunner: DockerRunner = {
             }
             return;
           }
-          const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
+          const stderrText = redactSecrets(
+            stripAnsi(Buffer.concat(stderrChunks).toString('utf8')),
+          ).trim();
           const detail = stderrText ? `: ${stderrText}` : '';
           const signalNote = signal ? ` (signal ${signal})` : '';
           fail(new Error(`docker ${args[0] ?? ''} exited with code ${code}${signalNote}${detail}`));
@@ -740,7 +784,7 @@ export class DockerClient {
     try {
       await this.runner.exec(['volume', 'rm', '-f', volumeName]);
     } catch (err) {
-      if (isNotFoundError(err)) {
+      if (isDockerVolumeNotFoundError(err)) {
         return;
       }
       throw err;
@@ -790,13 +834,9 @@ export class DockerClient {
       `PARANO1D_NETWORK=${opts.parano1dNetwork}`,
     ];
 
-    if (opts.mock) {
-      args.push('-e', 'PARANO1D_MOCK=1');
-    }
-
     args.push(opts.image);
 
-    const { stdout } = await this.runner.exec(args);
+    const { stdout } = await this.runner.exec(args, { timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS });
     const containerId = stdout.trim();
     if (!containerId) {
       throw new Error('docker run returned an empty container ID');
@@ -848,9 +888,11 @@ export class DockerClient {
   async stopContainer(containerIdOrName: string): Promise<void> {
     assertSafeDockerName(containerIdOrName, 'container identifier');
     try {
-      await this.runner.exec(['stop', containerIdOrName]);
+      await this.runner.exec(['stop', '-t', String(DOCKER_STOP_GRACE_SECONDS), containerIdOrName], {
+        timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS,
+      });
     } catch (err) {
-      if (isNotFoundError(err)) {
+      if (isDockerContainerNotFoundError(err)) {
         return;
       }
       throw err;
@@ -859,7 +901,9 @@ export class DockerClient {
 
   async startContainer(containerIdOrName: string): Promise<void> {
     assertSafeDockerName(containerIdOrName, 'container identifier');
-    await this.runner.exec(['start', containerIdOrName]);
+    await this.runner.exec(['start', containerIdOrName], {
+      timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS,
+    });
   }
 
   async removeContainer(containerIdOrName: string): Promise<void> {
@@ -867,7 +911,7 @@ export class DockerClient {
     try {
       await this.runner.exec(['rm', '-f', containerIdOrName]);
     } catch (err) {
-      if (isNotFoundError(err)) {
+      if (isDockerContainerNotFoundError(err)) {
         return;
       }
       throw err;
@@ -905,7 +949,7 @@ export class DockerClient {
           '_',
           fileName,
         ],
-        { maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
+        { timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS, maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
       );
       return stdout;
     } catch (err) {
@@ -948,7 +992,7 @@ export class DockerClient {
         '_',
         fileName,
       ],
-      { stdin: content, maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
+      { stdin: content, timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS, maxBuffer: DEFAULT_MAX_BUFFER_BYTES },
     );
   }
 
@@ -965,21 +1009,24 @@ export class DockerClient {
     assertSafeDockerImage(image);
     assertSafeVolumeFileName(fileName);
 
-    await this.runner.exec([
-      'run',
-      '--rm',
-      '--network',
-      'none',
-      '-v',
-      `${volumeName}:/data`,
-      '--entrypoint',
-      'sh',
-      image,
-      '-c',
-      SECURE_REMOVE_VOLUME_FILE_SCRIPT,
-      '_',
-      fileName,
-    ]);
+    await this.runner.exec(
+      [
+        'run',
+        '--rm',
+        '--network',
+        'none',
+        '-v',
+        `${volumeName}:/data`,
+        '--entrypoint',
+        'sh',
+        image,
+        '-c',
+        SECURE_REMOVE_VOLUME_FILE_SCRIPT,
+        '_',
+        fileName,
+      ],
+      { timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS },
+    );
   }
 
   /**
@@ -990,7 +1037,7 @@ export class DockerClient {
     assertSafeDockerName(containerIdOrName, 'container identifier');
     const { stdout } = await this.runner.exec(
       ['exec', containerIdOrName, 'sh', '-c', LIST_EXISTING_STATE_PATHS_SCRIPT, '_', ...BACKUP_STATE_PATHS],
-      { timeoutMs: CLI_STATUS_TIMEOUT_MS },
+      { timeoutMs: BACKUP_PREFLIGHT_TIMEOUT_MS },
     );
     return stdout
       .split('\n')
@@ -1029,7 +1076,7 @@ export class DockerClient {
         '_',
         ...BACKUP_STATE_PATHS,
       ],
-      { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS },
+      { timeoutMs: DOCKER_LIFECYCLE_TIMEOUT_MS },
     );
     return stdout
       .split('\n')
@@ -1038,16 +1085,23 @@ export class DockerClient {
   }
 
   /**
-   * Streams a `.tar.gz` archive from `/data` inside a running container.
+   * Streams a tar archive (gzipped by default, or uncompressed when `uncompressed === true`
+   * so the control plane can compress on the host outside the container's CPU quota) from
+   * `/data` inside a running container.
    * By default (`includeWallet === false`), checks inside the container which paths from
    * `BACKUP_STATE_PATHS` actually exist and archives only those (or emits a valid empty
-   * gzipped tar when none exist), strictly excluding `wallet.key` and `p2p_identity.key`
+   * tar when none exist), strictly excluding `wallet.key` and `p2p_identity.key`
    * with zero `Cannot stat` stderr warnings.
-   * When `includeWallet === true`, archives `.` while excluding transient sync staging
-   * directories and `mdbx.lck`.
+   * When `includeWallet === true`, archives `.` while excluding `mdbx.dat`, transient sync staging
+   * directories, and `mdbx.lck`, allowing GNU tar exit code `1` (live file changed warning).
    */
-  streamBackupTar(containerIdOrName: string, includeWallet = false): DockerSpawnResult {
+  streamBackupTar(
+    containerIdOrName: string,
+    includeWallet = false,
+    uncompressed = false,
+  ): DockerSpawnResult {
     assertSafeDockerName(containerIdOrName, 'container identifier');
+    const tarFlags = uncompressed ? '-cf' : '-czf';
     const args = includeWallet
       ? [
           'exec',
@@ -1056,7 +1110,7 @@ export class DockerClient {
           ...BACKUP_FULL_EXCLUDES.map((pattern) => `--exclude=${pattern}`),
           '-C',
           '/data',
-          '-czf',
+          tarFlags,
           '-',
           '.',
         ]
@@ -1065,11 +1119,13 @@ export class DockerClient {
           containerIdOrName,
           'sh',
           '-c',
-          STREAM_EXISTING_STATE_TAR_SCRIPT,
+          uncompressed
+            ? STREAM_EXISTING_STATE_TAR_UNCOMPRESSED_SCRIPT
+            : STREAM_EXISTING_STATE_TAR_SCRIPT,
           '_',
           ...BACKUP_STATE_PATHS,
         ];
-    return this.runner.spawn(args);
+    return this.runner.spawn(args, includeWallet ? { allowedExitCodes: [0, 1] } : undefined);
   }
 
   /**
@@ -1085,11 +1141,16 @@ export class DockerClient {
     assertSafeDockerName(volumeName, 'volume name');
     assertSafeDockerImage(image);
 
+    const helperName = `noid-backup-${randomBytes(8).toString('hex')}`;
+    assertSafeDockerName(helperName, 'backup helper container name');
+
     const tarFlags = uncompressed ? '-cf' : '-czf';
     const args = includeWallet
       ? [
           'run',
           '--rm',
+          '--name',
+          helperName,
           '--network',
           'none',
           '-v',
@@ -1107,6 +1168,8 @@ export class DockerClient {
       : [
           'run',
           '--rm',
+          '--name',
+          helperName,
           '--network',
           'none',
           '-v',
@@ -1121,7 +1184,29 @@ export class DockerClient {
           '_',
           ...BACKUP_STATE_PATHS,
         ];
-    return this.runner.spawn(args);
+
+    let cleanupStarted = false;
+    const cleanupHelperContainer = (): void => {
+      if (cleanupStarted) {
+        return;
+      }
+      cleanupStarted = true;
+      void this.runner
+        .exec(['rm', '-f', helperName], { timeoutMs: 10_000 })
+        .catch(() => {
+          // Best-effort cleanup; container may already have exited and been auto-removed via --rm.
+        });
+    };
+
+    const result = this.runner.spawn(args, { onTerminate: cleanupHelperContainer });
+    return {
+      stream: result.stream,
+      done: result.done,
+      kill: () => {
+        result.kill();
+        cleanupHelperContainer();
+      },
+    };
   }
 
   /**

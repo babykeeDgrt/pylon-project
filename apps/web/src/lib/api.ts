@@ -2,12 +2,18 @@ import type {
 	AccountResponse,
 	CreateNodeRequest,
 	CreateNodeResponse,
+	CreateSharedApiKeyResponse,
 	HealthResponse,
+	ListSharedApiKeysResponse,
 	LocalAuthResponse,
 	NodeLogsResponse,
 	NodePlan,
 	NodeStatusResponse,
-	RotateTokenResponse
+	PublicNodeSummary,
+	RevokeSharedApiKeyResponse,
+	RotateTokenResponse,
+	SharedApiKeySummary,
+	SharedPoolStatusResponse
 } from '@noid-cloud/shared';
 import { buildApiUrl, extractBackupFilename } from './format';
 
@@ -242,7 +248,7 @@ export async function fetchHealth(options: ApiRequestOptions = {}): Promise<Heal
 		});
 	} catch (err) {
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
-		throw new ApiError(0, 'Unable to reach the 01 control plane (/health).');
+		throw new ApiError(0, 'Unable to reach the Pylon control plane (/health).');
 	}
 
 	// Control plane returns 503 with a JSON HealthResponse body when DB or hardware gate fails.
@@ -297,7 +303,7 @@ export async function createNode(
 		if (err instanceof DOMException && err.name === 'AbortError') throw err;
 		throw new ApiError(
 			0,
-			'Network error while deploying node. Confirm the 01 control plane is running and reachable.'
+			'Network error while deploying node. Confirm the Pylon control plane is running and reachable.'
 		);
 	}
 
@@ -349,6 +355,50 @@ export async function fetchNodeStatus(
 	}
 
 	return (await response.json()) as NodeStatusResponse;
+}
+
+export interface UpdateNodeAllowedOriginsResponse {
+	node: PublicNodeSummary;
+}
+
+export async function updateNodeAllowedOrigins(
+	nodeId: string,
+	accessToken: string,
+	allowedOrigins: string[],
+	options: ApiRequestOptions = {}
+): Promise<UpdateNodeAllowedOriginsResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl(
+		`/api/nodes/${encodeURIComponent(nodeId)}/origins`,
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'PATCH',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: JSON.stringify({ allowedOrigins }),
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while updating allowed RPC origins.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Failed to update allowed origins (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as UpdateNodeAllowedOriginsResponse;
 }
 
 export async function rotateNodeToken(
@@ -481,11 +531,20 @@ export interface DownloadBackupResult {
 	isEmpty: boolean;
 }
 
+export interface DownloadBackupOptions extends ApiRequestOptions {
+	/** Called as chunks arrive with the total number of bytes downloaded so far. */
+	onProgress?: (loadedBytes: number) => void;
+	/** Abort if no headers or bytes arrive within this many milliseconds (default 120s). */
+	stallTimeoutMs?: number;
+}
+
+export const DEFAULT_BACKUP_STALL_TIMEOUT_MS = 120_000;
+
 export async function downloadNodeBackup(
 	nodeId: string,
 	accessToken: string,
 	includeWallet: boolean,
-	options: ApiRequestOptions = {}
+	options: DownloadBackupOptions = {}
 ): Promise<DownloadBackupResult> {
 	const doFetch = resolveFetch(options.fetchImpl);
 	const query = includeWallet ? '?include_wallet=1' : '';
@@ -494,38 +553,126 @@ export async function downloadNodeBackup(
 		`/api/nodes/${encodeURIComponent(nodeId)}/backup${query}`,
 		options.apiBaseUrl ?? DEFAULT_API_BASE
 	);
-	let response: Response;
+
+	const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_BACKUP_STALL_TIMEOUT_MS;
+	const internalController = new AbortController();
+	let stalled = false;
+	let stallTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const resetStallTimer = () => {
+		if (stallTimer !== undefined) {
+			clearTimeout(stallTimer);
+		}
+		if (stallTimeoutMs > 0) {
+			stallTimer = setTimeout(() => {
+				stalled = true;
+				internalController.abort();
+			}, stallTimeoutMs);
+		}
+	};
+
+	const clearStallTimer = () => {
+		if (stallTimer !== undefined) {
+			clearTimeout(stallTimer);
+			stallTimer = undefined;
+		}
+	};
+
+	const onExternalAbort = () => {
+		internalController.abort(options.signal?.reason);
+	};
+
+	if (options.signal) {
+		if (options.signal.aborted) {
+			throw new DOMException('The operation was aborted.', 'AbortError');
+		}
+		options.signal.addEventListener('abort', onExternalAbort, { once: true });
+	}
+
+	resetStallTimer();
+
 	try {
-		response = await doFetch(url, {
-			method: 'GET',
-			headers: {
-				Authorization: `Bearer ${accessToken}`
-			},
-			cache: 'no-store',
-			signal: options.signal
-		});
-	} catch (err) {
-		if (err instanceof DOMException && err.name === 'AbortError') throw err;
-		throw new ApiError(0, 'Network error while downloading backup archive.');
-	}
+		let response: Response;
+		try {
+			response = await doFetch(url, {
+				method: 'GET',
+				headers: {
+					Authorization: `Bearer ${accessToken}`
+				},
+				cache: 'no-store',
+				signal: internalController.signal
+			});
+		} catch (err) {
+			if (stalled) {
+				throw new ApiError(
+					0,
+					`Backup request stalled with no response after ${Math.round(stallTimeoutMs / 1000)}s. Please try again.`
+				);
+			}
+			if (err instanceof DOMException && err.name === 'AbortError') throw err;
+			throw new ApiError(0, 'Network error while downloading backup archive.');
+		}
 
-	if (!response.ok) {
-		const serverMessage = await readServerErrorMessage(response);
-		throw new ApiError(
-			response.status,
-			serverMessage ?? `Backup download failed (HTTP ${response.status}).`,
-			serverMessage
+		if (!response.ok) {
+			clearStallTimer();
+			const serverMessage = await readServerErrorMessage(response);
+			throw new ApiError(
+				response.status,
+				serverMessage ?? `Backup download failed (HTTP ${response.status}).`,
+				serverMessage
+			);
+		}
+
+		const filename = extractBackupFilename(
+			response.headers.get('content-disposition'),
+			nodeId,
+			includeWallet
 		);
-	}
+		const isEmpty = response.headers.get('x-noid-backup-empty') === 'true';
 
-	const filename = extractBackupFilename(
-		response.headers.get('content-disposition'),
-		nodeId,
-		includeWallet
-	);
-	const isEmpty = response.headers.get('x-noid-backup-empty') === 'true';
-	const blob = await response.blob();
-	return { blob, filename, includesWallet: includeWallet, isEmpty };
+		let blob: Blob;
+		try {
+			if (response.body) {
+				const reader = response.body.getReader();
+				const chunks: BlobPart[] = [];
+				let loadedBytes = 0;
+				while (true) {
+					resetStallTimer();
+					const { done, value } = await reader.read();
+					if (done) break;
+					if (value && value.byteLength > 0) {
+						chunks.push(new Uint8Array(value));
+						loadedBytes += value.byteLength;
+						options.onProgress?.(loadedBytes);
+					}
+				}
+				blob = new Blob(chunks, {
+					type: response.headers.get('content-type') ?? 'application/gzip'
+				});
+			} else {
+				resetStallTimer();
+				blob = await response.blob();
+				options.onProgress?.(blob.size);
+			}
+		} catch (err) {
+			if (stalled) {
+				throw new ApiError(
+					0,
+					`Backup stream stalled with no data for ${Math.round(stallTimeoutMs / 1000)}s. Please try again.`
+				);
+			}
+			if (err instanceof DOMException && err.name === 'AbortError') throw err;
+			throw new ApiError(
+				response.status,
+				'Backup stream was interrupted while downloading. Please try again.'
+			);
+		}
+
+		return { blob, filename, includesWallet: includeWallet, isEmpty };
+	} finally {
+		clearStallTimer();
+		options.signal?.removeEventListener('abort', onExternalAbort);
+	}
 }
 
 export interface DeleteNodeResponse {
@@ -573,6 +720,199 @@ export async function destroyNode(
 	}
 
 	return (await response.json()) as DeleteNodeResponse;
+}
+
+export async function fetchSharedPoolStatus(
+	accessToken: string,
+	options: ApiRequestOptions = {}
+): Promise<SharedPoolStatusResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/shared-pool/status', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'GET',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				Accept: 'application/json'
+			},
+			cache: 'no-store',
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Unable to reach shared pool status endpoint.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Shared pool status check failed (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as SharedPoolStatusResponse;
+}
+
+export async function listSharedApiKeys(
+	accessToken: string,
+	options: ApiRequestOptions = {}
+): Promise<ListSharedApiKeysResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/shared-keys', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'GET',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				Accept: 'application/json'
+			},
+			cache: 'no-store',
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Unable to load shared RPC API keys.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Failed to load API keys (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as ListSharedApiKeysResponse;
+}
+
+export interface CreateSharedApiKeyOptions extends ApiRequestOptions {
+	allowedOrigins?: string[];
+}
+
+export async function createSharedApiKey(
+	accessToken: string,
+	label: string,
+	options: CreateSharedApiKeyOptions = {}
+): Promise<CreateSharedApiKeyResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/shared-keys', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	const payload: { label: string; allowedOrigins?: string[] } = { label };
+	if (options.allowedOrigins !== undefined) {
+		payload.allowedOrigins = options.allowedOrigins;
+	}
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: JSON.stringify(payload),
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while creating shared RPC API key.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Failed to create API key (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as CreateSharedApiKeyResponse;
+}
+
+export interface UpdateSharedApiKeyOriginsResponse {
+	key: SharedApiKeySummary;
+}
+
+export async function updateSharedApiKeyOrigins(
+	accessToken: string,
+	keyId: string,
+	allowedOrigins: string[],
+	options: ApiRequestOptions = {}
+): Promise<UpdateSharedApiKeyOriginsResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl(
+		`/api/shared-keys/${encodeURIComponent(keyId)}`,
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'PATCH',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: JSON.stringify({ allowedOrigins }),
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while updating API key allowed origins.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Failed to update API key allowed origins (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as UpdateSharedApiKeyOriginsResponse;
+}
+
+export async function revokeSharedApiKey(
+	accessToken: string,
+	keyId: string,
+	options: ApiRequestOptions = {}
+): Promise<RevokeSharedApiKeyResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl(
+		`/api/shared-keys/${encodeURIComponent(keyId)}`,
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'DELETE',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				Accept: 'application/json'
+			},
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Network error while revoking shared RPC API key.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ?? `Failed to revoke API key (HTTP ${response.status}).`,
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as RevokeSharedApiKeyResponse;
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

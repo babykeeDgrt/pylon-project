@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import type { NodeLogsResponse, NodeStatusResponse } from '@noid-cloud/shared';
 	import { ApiError, fetchNodeLogs } from '$lib/api';
+	import { copyToClipboard } from '$lib/clipboard';
 	import { formatMetric, formatTimestamp, type ActiveNodeContext } from '$lib/format';
 	import Icon from './Icon.svelte';
 
@@ -13,7 +14,6 @@
 		nodeStatus,
 		isSuspended,
 		nodeGone,
-		isActive,
 		onUnauthorized,
 		onAnnounce
 	}: {
@@ -22,149 +22,186 @@
 		nodeStatus: NodeStatusResponse | null;
 		isSuspended: boolean;
 		nodeGone: boolean;
-		isActive: boolean;
-		onUnauthorized: () => void;
+		onUnauthorized: (failedToken?: string) => void;
 		onAnnounce: (message: string) => void;
 	} = $props();
 
 	let tail = $state<number>(100);
+	let lineWrap = $state(true);
 	let logsData = $state<NodeLogsResponse | null>(null);
 	let loading = $state(false);
 	let logsError = $state<string | null>(null);
-	let loadedOnce = $state(false);
+	let logsCopied = $state(false);
+
+	let activeController: AbortController | null = null;
+	let requestSeq = 0;
+	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
 	let metrics = $derived(nodeStatus?.metrics);
+	let hasLogs = $derived(!isSuspended && logsData !== null && logsData.lines.length > 0);
 
-	async function loadLogs(signal?: AbortSignal) {
+	async function loadLogs(externalSignal?: AbortSignal) {
 		if (nodeGone || isSuspended) return;
+
+		activeController?.abort();
+		const controller = new AbortController();
+		activeController = controller;
+		const seq = ++requestSeq;
+
+		const onExternalAbort = () => controller.abort();
+		if (externalSignal) {
+			if (externalSignal.aborted) {
+				controller.abort();
+				return;
+			}
+			externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+		}
+
 		loading = true;
 		logsError = null;
+		const token = untrack(() => accessToken);
 		try {
-			const res = await fetchNodeLogs(node.nodeId, accessToken, tail, { signal });
+			const res = await fetchNodeLogs(node.nodeId, token, tail, {
+				signal: controller.signal
+			});
+			if (seq !== requestSeq) return;
 			logsData = res;
-			loadedOnce = true;
 			onAnnounce(`Loaded ${res.lines.length} log lines.`);
 		} catch (err) {
 			if (err instanceof DOMException && err.name === 'AbortError') return;
+			if (seq !== requestSeq) return;
 			if (err instanceof ApiError && err.status === 401) {
-				onUnauthorized();
+				onUnauthorized(token);
 				return;
 			}
 			if (err instanceof ApiError && err.status === 503) {
 				logsError =
-					err.serverMessage ?? 'Container logs are temporarily unavailable while the node is stopped.';
+					err.serverMessage ??
+					'Container logs are temporarily unavailable while the node is stopped.';
 			} else {
 				logsError = err instanceof ApiError ? err.message : 'Unable to fetch container logs.';
 			}
-			loadedOnce = true;
 		} finally {
-			loading = false;
+			externalSignal?.removeEventListener('abort', onExternalAbort);
+			if (seq === requestSeq) {
+				loading = false;
+				if (activeController === controller) {
+					activeController = null;
+				}
+			}
 		}
 	}
 
-	// Auto-load logs when the tab is opened while active (and retry after reactivation from suspended)
+	// Fetch immediately on mount and reset cleanly when switching between suspended/active or node changes.
 	$effect(() => {
-		if (isSuspended) {
-			loadedOnce = false;
+		void node.nodeId;
+		if (isSuspended || nodeGone) {
+			requestSeq++;
+			activeController?.abort();
+			activeController = null;
+			loading = false;
+			logsData = null;
 			logsError = null;
 			return;
 		}
-		if (!isActive || loadedOnce || nodeGone) return;
 		const controller = new AbortController();
-		let completed = false;
 		untrack(() => {
-			void loadLogs(controller.signal).finally(() => {
-				completed = true;
-			});
+			void loadLogs(controller.signal);
 		});
 		return () => {
-			if (!completed) {
-				controller.abort();
-			}
+			controller.abort();
+			activeController?.abort();
+		};
+	});
+
+	$effect(() => {
+		return () => {
+			if (copyTimer) clearTimeout(copyTimer);
 		};
 	});
 
 	function handleTailChange() {
-		if (isActive && !nodeGone && !isSuspended) {
-			loadLogs();
+		if (!nodeGone && !isSuspended) {
+			void loadLogs();
 		}
+	}
+
+	async function handleCopyLogs() {
+		if (!logsData || logsData.lines.length === 0 || isSuspended) return;
+		const ok = await copyToClipboard(logsData.lines.join('\n'));
+		if (copyTimer) clearTimeout(copyTimer);
+		logsCopied = ok;
+		onAnnounce(ok ? 'Container logs copied to clipboard.' : 'Could not copy container logs.');
+		copyTimer = setTimeout(() => {
+			logsCopied = false;
+		}, 2000);
 	}
 </script>
 
-<div class="space-y-6">
-	<!-- Per-node RPC Metrics -->
-	<section aria-labelledby="metrics-heading" class="space-y-3">
-		<div class="flex items-center justify-between gap-2">
-			<h2 id="metrics-heading" class="text-base font-semibold text-zinc-100">
-				RPC Gateway Metrics
-			</h2>
-			<span class="text-xs text-zinc-400">Updated with node status polling</span>
+<div class="space-y-4">
+	<!-- Gateway Counters -->
+	<section aria-label="RPC gateway metrics" class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+		<div class="card px-4 py-3">
+			<p class="text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
+				Total Requests
+			</p>
+			<p
+				data-testid="metric-total-requests"
+				class="mt-1 font-mono text-xl font-semibold tabular-nums text-[var(--text)]"
+			>
+				{formatMetric(metrics?.totalRequests)}
+			</p>
 		</div>
 
-		<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-			<div class="rounded-lg border border-zinc-800 bg-zinc-900/70 p-4">
-				<p class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-					Total Requests
-				</p>
-				<p
-					data-testid="metric-total-requests"
-					class="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-zinc-100"
-				>
-					{formatMetric(metrics?.totalRequests)}
-				</p>
-			</div>
+		<div class="card px-4 py-3">
+			<p class="text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
+				Error Count
+			</p>
+			<p
+				data-testid="metric-error-count"
+				class="mt-1 font-mono text-xl font-semibold tabular-nums {metrics && metrics.errorCount > 0
+					? 'text-[var(--rose-text)]'
+					: 'text-[var(--text)]'}"
+			>
+				{formatMetric(metrics?.errorCount)}
+			</p>
+		</div>
 
-			<div class="rounded-lg border border-zinc-800 bg-zinc-900/70 p-4">
-				<p class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Error Count</p>
-				<p
-					data-testid="metric-error-count"
-					class="mt-1.5 font-mono text-2xl font-semibold tabular-nums {metrics && metrics.errorCount > 0
-						? 'text-rose-300'
-						: 'text-zinc-100'}"
-				>
-					{formatMetric(metrics?.errorCount)}
-				</p>
-			</div>
-
-			<div class="rounded-lg border border-zinc-800 bg-zinc-900/70 p-4">
-				<p class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Last Request</p>
-				<p
-					data-testid="metric-last-request"
-					class="mt-1.5 text-sm font-medium leading-snug text-zinc-200"
-				>
-					{metrics?.lastRequestAt ? formatTimestamp(metrics.lastRequestAt) : '—'}
-				</p>
-			</div>
+		<div class="card px-4 py-3">
+			<p class="text-[11px] font-medium uppercase tracking-wider text-[var(--text-subtle)]">
+				Last Request
+			</p>
+			<p
+				data-testid="metric-last-request"
+				class="mt-1 font-mono text-xs font-medium leading-snug text-[var(--text-muted)]"
+			>
+				{metrics?.lastRequestAt ? formatTimestamp(metrics.lastRequestAt) : '—'}
+			</p>
 		</div>
 	</section>
 
-	<!-- Container Logs -->
-	<section
-		class="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/70 p-5 sm:p-6"
-		aria-labelledby="logs-heading"
-	>
+	<!-- Container Logs Terminal -->
+	<section class="card space-y-3 p-4 sm:p-5" aria-labelledby="logs-heading">
 		<div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-			<div class="flex flex-wrap items-center gap-2.5">
-				<h2 id="logs-heading" class="text-base font-semibold text-zinc-100">Container Logs</h2>
+			<div class="flex flex-wrap items-center gap-2">
+				<h2 id="logs-heading" class="text-sm font-semibold text-[var(--text)]">Container Logs</h2>
 				{#if logsData?.truncated && !isSuspended}
-					<span
-						data-testid="logs-truncated-badge"
-						class="rounded-full border border-amber-500/40 bg-amber-950/50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-200"
-					>
-						Truncated (last {logsData.tail})
+					<span data-testid="logs-truncated-badge" class="status-pill tone-amber">
+						<span class="dot dot-amber"></span>
+						<span>Truncated (last {logsData.tail})</span>
 					</span>
 				{/if}
 			</div>
 
 			<div class="flex flex-wrap items-center gap-2">
-				<label for="logs-tail-select" class="text-xs font-medium text-zinc-400">Tail</label>
+				<label for="logs-tail-select" class="visually-hidden">Log tail line count</label>
 				<select
 					id="logs-tail-select"
 					data-testid="logs-tail-select"
 					bind:value={tail}
 					onchange={handleTailChange}
 					disabled={loading || nodeGone || isSuspended}
-					class="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 disabled:opacity-50"
+					class="select h-7 w-auto py-0 pr-7 pl-2 font-mono text-xs"
 				>
 					{#each TAIL_OPTIONS as option (option)}
 						<option value={option}>{option} lines</option>
@@ -173,13 +210,37 @@
 
 				<button
 					type="button"
+					data-testid="logs-wrap-toggle"
+					aria-pressed={lineWrap}
+					onclick={() => (lineWrap = !lineWrap)}
+					class="btn btn-sm {lineWrap
+						? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+						: ''}"
+				>
+					<Icon name="wrap-text" class="h-3.5 w-3.5" />
+					<span>Wrap</span>
+				</button>
+
+				<button
+					type="button"
+					data-testid="logs-copy-button"
+					disabled={!hasLogs}
+					onclick={handleCopyLogs}
+					class="btn btn-sm"
+				>
+					<Icon name={logsCopied ? 'check' : 'copy'} class="h-3.5 w-3.5" />
+					<span>{logsCopied ? 'Copied' : 'Copy Logs'}</span>
+				</button>
+
+				<button
+					type="button"
 					data-testid="logs-refresh-button"
 					disabled={loading || nodeGone || isSuspended}
-					onclick={() => loadLogs()}
-					class="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:border-zinc-500 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+					onclick={() => void loadLogs()}
+					class="btn btn-sm"
 				>
 					<Icon name="refresh" class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
-					<span>{loading ? 'Refreshing…' : 'Refresh Logs'}</span>
+					<span>{loading ? 'Refreshing…' : 'Refresh'}</span>
 				</button>
 			</div>
 		</div>
@@ -188,26 +249,22 @@
 			<div
 				data-testid="logs-suspended-notice"
 				role="note"
-				class="flex items-center justify-center gap-2.5 rounded-lg border border-dashed border-amber-500/40 bg-amber-950/20 px-4 py-10 text-center text-xs text-amber-200"
+				class="inset-box flex items-center justify-center gap-2 px-4 py-10 text-center text-xs text-[var(--amber-text)]"
 			>
-				<Icon name="lock" class="h-4 w-4 shrink-0 text-amber-400" />
+				<Icon name="lock" class="h-4 w-4 shrink-0" />
 				<span>Node is stopped while suspended — logs resume when reactivated.</span>
 			</div>
 		{:else}
 			{#if logsError}
-				<div
-					data-testid="logs-error"
-					role="alert"
-					class="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-950/40 p-3.5 text-xs text-rose-200"
-				>
-					<Icon name="warning" class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+				<div data-testid="logs-error" role="alert" class="banner banner-rose justify-start text-xs">
+					<Icon name="warning" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
 					<span>{logsError}</span>
 				</div>
 			{/if}
 
 			{#if loading && !logsData}
 				<div
-					class="flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-12 text-xs text-zinc-400"
+					class="log-console flex items-center justify-center gap-2 px-4 py-12 text-xs text-[var(--text-muted)]"
 				>
 					<Icon name="spinner" class="h-4 w-4" />
 					<span>Loading container logs…</span>
@@ -215,11 +272,13 @@
 			{:else if logsData && logsData.lines.length > 0}
 				<pre
 					data-testid="logs-output"
-					class="max-h-[28rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 font-mono text-xs leading-relaxed text-zinc-200"><code>{logsData.lines.join('\n')}</code></pre>
+					class="log-console max-h-[28rem] overflow-y-auto p-3.5 text-xs leading-relaxed text-[var(--text)] {lineWrap
+						? 'overflow-x-hidden whitespace-pre-wrap break-words'
+						: 'overflow-x-auto whitespace-pre'}"><code>{logsData.lines.join('\n')}</code></pre>
 			{:else if !logsError}
 				<div
 					data-testid="logs-empty"
-					class="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 px-4 py-10 text-center text-xs text-zinc-400"
+					class="inset-box px-4 py-10 text-center text-xs text-[var(--text-subtle)]"
 				>
 					No container log lines returned yet.
 				</div>

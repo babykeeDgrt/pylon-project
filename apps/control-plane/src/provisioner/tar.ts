@@ -54,6 +54,7 @@ export interface RewriteTarOptions {
 export interface RewriteTarResult {
   stream: ReadableStream<Uint8Array>;
   done: Promise<void>;
+  abort: () => void;
 }
 
 interface ParsedTarHeader {
@@ -496,6 +497,24 @@ export function rewriteTarAndGzip(
     current: null,
   };
 
+  const abort = (reason?: unknown): void => {
+    if (cancelled) {
+      return;
+    }
+    cancelled = true;
+    const abortErr = reason instanceof Error ? reason : new Error('Tar stream aborted');
+    abortController.abort(abortErr);
+    gzip.destroy();
+    try {
+      controllerRef.current?.error(abortErr);
+    } catch {
+      // Stream already closed or errored.
+    }
+    if (reader) {
+      void reader.cancel(abortErr).catch(() => {});
+    }
+  };
+
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       controllerRef.current = controller;
@@ -790,5 +809,212 @@ export function rewriteTarAndGzip(
     }
   })();
 
-  return { stream, done };
+  return { stream, done, abort: () => abort() };
+}
+
+export interface GzipStreamOptions {
+  /** zlib compression level (1 = fastest, 9 = smallest). Defaults to `1`. */
+  level?: number;
+}
+
+/**
+ * Compresses a `ReadableStream<Uint8Array>` with zlib gzip on the host with full
+ * backpressure, cancellation, and error propagation.
+ */
+export function gzipStream(
+  sourceStream: ReadableStream<Uint8Array>,
+  options: GzipStreamOptions = {},
+): RewriteTarResult {
+  const gzip = createGzip({ level: options.level ?? 1 });
+  const abortController = new AbortController();
+  let cancelled = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const controllerRef: { current: ReadableStreamDefaultController<Uint8Array> | null } = {
+    current: null,
+  };
+
+  const abort = (reason?: unknown): void => {
+    if (cancelled) {
+      return;
+    }
+    cancelled = true;
+    const abortErr = reason instanceof Error ? reason : new Error('Gzip stream aborted');
+    abortController.abort(abortErr);
+    gzip.destroy();
+    try {
+      controllerRef.current?.error(abortErr);
+    } catch {
+      // Stream already closed or errored.
+    }
+    if (reader) {
+      void reader.cancel(abortErr).catch(() => {});
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controllerRef.current = controller;
+      gzip.on('data', (chunk: Buffer) => {
+        if (cancelled) {
+          return;
+        }
+        try {
+          const copy = new Uint8Array(chunk.byteLength);
+          copy.set(chunk);
+          controller.enqueue(copy);
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            gzip.pause();
+          }
+        } catch {
+          // Stream already closed or errored.
+        }
+      });
+      gzip.on('end', () => {
+        if (cancelled) {
+          return;
+        }
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed or errored.
+        }
+      });
+      gzip.on('error', (err) => {
+        if (cancelled) {
+          return;
+        }
+        try {
+          controller.error(err);
+        } catch {
+          // Stream already closed or errored.
+        }
+      });
+    },
+    pull() {
+      if (!cancelled) {
+        gzip.resume();
+      }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      abortController.abort(reason);
+      gzip.destroy();
+      if (reader) {
+        await reader.cancel(reason).catch(() => {});
+      }
+    },
+  });
+
+  const writeChunk = (chunk: Uint8Array): Promise<void> => {
+    if (cancelled || gzip.destroyed || chunk.byteLength === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const canContinue = gzip.write(chunk);
+      if (canContinue) {
+        resolve();
+        return;
+      }
+      const cleanup = () => {
+        gzip.off('drain', onDrain);
+        gzip.off('error', onError);
+        gzip.off('close', onClose);
+        abortController.signal.removeEventListener('abort', onAbort);
+      };
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve();
+      };
+      gzip.once('drain', onDrain);
+      gzip.once('error', onError);
+      gzip.once('close', onClose);
+      abortController.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  const endGzip = (): Promise<void> => {
+    if (cancelled || gzip.destroyed) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        gzip.off('finish', onFinish);
+        gzip.off('error', onError);
+        gzip.off('close', onClose);
+        abortController.signal.removeEventListener('abort', onAbort);
+      };
+      const onFinish = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve();
+      };
+      gzip.once('finish', onFinish);
+      gzip.once('error', onError);
+      gzip.once('close', onClose);
+      abortController.signal.addEventListener('abort', onAbort, { once: true });
+      gzip.end();
+    });
+  };
+
+  const done = (async (): Promise<void> => {
+    reader = sourceStream.getReader();
+    try {
+      while (!cancelled) {
+        const { value, done: sourceDone } = await reader.read();
+        if (sourceDone) {
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          await writeChunk(value);
+        }
+      }
+      if (!cancelled) {
+        await endGzip();
+      }
+    } catch (err) {
+      if (!cancelled) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        abortController.abort(error);
+        try {
+          controllerRef.current?.error(error);
+        } catch {
+          // Stream already errored or closed.
+        }
+        gzip.destroy(error);
+        await reader.cancel(error).catch(() => {});
+        throw error;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Lock may already be released.
+      }
+    }
+  })();
+
+  return { stream, done, abort: () => abort() };
 }
