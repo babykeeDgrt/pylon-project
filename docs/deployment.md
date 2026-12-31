@@ -6,7 +6,7 @@ This guide covers host requirements, database migrations, configuration, timeout
 
 ### Host and runtime requirements
 
-- An `x86_64` Linux host with SSE4.1 and PCLMULQDQ support (such as GCP `n2-standard-4`, or the N2, C3, and E2 families). [`docker/parano1d-node/Dockerfile`](../docker/parano1d-node/Dockerfile) checks `uname -m == x86_64` at build time and downloads `parano1d-core-v2.1.0-linux-x86_64.tar.gz`.
+- An `x86_64` Linux host with SSE4.1 and PCLMULQDQ support. [`docker/parano1d-node/Dockerfile`](../docker/parano1d-node/Dockerfile) checks `uname -m == x86_64` at build time and downloads `parano1d-core-v2.1.0-linux-x86_64.tar.gz`.
 - Docker Engine and the Docker Compose plugin (`docker compose`). The control plane mounts `/var/run/docker.sock` to manage tenant and shared-pool containers.
 - Node.js `>=22` ([`package.json`](../package.json)) for local builds outside Docker. The production image builds on `node:24-bookworm-slim` with `pnpm@11.8.0` ([`deploy/Dockerfile.control-plane`](../deploy/Dockerfile.control-plane)).
 - A Supabase project (Postgres 13+ with built-in `gen_random_uuid()` and Supabase Auth) for production (`AUTH_MODE=supabase`).
@@ -28,7 +28,7 @@ Default container environment:
 
 Hardware verification (`parano1d --check-hardware` printing `NODE READY` with exit code `0`) fails closed at three layers:
 
-1. During VM setup, [`deploy/gcp-vm-setup.sh`](../deploy/gcp-vm-setup.sh) runs `docker run --rm --entrypoint parano1d <PARANO1D_IMAGE> --check-hardware` right after building the node image and aborts if the exit code is non-zero or `NODE READY` is missing.
+1. During VM setup, [`deploy/vm-setup.sh`](../deploy/vm-setup.sh) runs `docker run --rm --entrypoint parano1d <PARANO1D_IMAGE> --check-hardware` right after building the node image and aborts if the exit code is non-zero or `NODE READY` is missing.
 2. Before the control plane binds HTTP, [`apps/control-plane/src/index.ts`](../apps/control-plane/src/index.ts) and [`apps/control-plane/src/security/hardware.ts`](../apps/control-plane/src/security/hardware.ts) run `docker run --rm --entrypoint parano1d <PARANO1D_IMAGE> --check-hardware` (`shell: false`, `HARDWARE_CHECK_TIMEOUT_MS = 30_000`). Any timeout, spawn error, non-zero exit, or missing `NODE READY` token on stdout aborts startup (`process.exit(1)`). At runtime, both `GET /health` and `POST /api/nodes` return HTTP `503` if a failed hardware check result is present.
 3. On every container start, [`docker/parano1d-node/entrypoint.sh`](../docker/parano1d-node/entrypoint.sh) runs `parano1d --check-hardware` and exits `1` unless the command succeeds and prints `NODE READY`.
 
@@ -103,8 +103,7 @@ These variables reflect [`apps/control-plane/src/config.ts`](../apps/control-pla
 | :--- | :--- | :--- | :--- |
 | `DOMAIN` | `deploy/.env` | none (required) | Public DNS hostname for Caddy TLS and `PUBLIC_BASE_URL` (no scheme, no trailing slash). |
 | `TLS_EMAIL` | `deploy/.env` | none (required) | Email address Caddy uses for Let's Encrypt certificates. |
-| `PARANO1D_VERSION` | `deploy/gcp-vm-setup.sh` / build arg | `v2.1.0` | Passed as `--build-arg PARANO1D_VERSION` when building `docker/parano1d-node`. |
-| `GCP_PROJECT`, `GCP_ZONE` | Runbook metadata | none | Referenced in the `gcloud` VM provisioning examples in `deploy/.env.example` and `deploy/gcp-vm-setup.sh`. |
+| `PARANO1D_VERSION` | `deploy/vm-setup.sh` / build arg | `v2.1.0` | Passed as `--build-arg PARANO1D_VERSION` when building `docker/parano1d-node`. |
 
 ### Dev vs. prod Compose differences
 
@@ -166,31 +165,11 @@ Full backups (`?include_wallet=1`) exclude `mdbx.dat`, `mdbx.lck`, and snapshot 
 
 ## 5. Production setup flow
 
-These steps match [`deploy/gcp-vm-setup.sh`](../deploy/gcp-vm-setup.sh), [`deploy/docker-compose.prod.yml`](../deploy/docker-compose.prod.yml), and [`deploy/Caddyfile`](../deploy/Caddyfile).
+These steps match [`deploy/vm-setup.sh`](../deploy/vm-setup.sh), [`deploy/docker-compose.prod.yml`](../deploy/docker-compose.prod.yml), and [`deploy/Caddyfile`](../deploy/Caddyfile).
 
 ### 1. Provision the VM and cloud firewall
 
-Provision an `x86_64` Ubuntu 24.04 LTS VM with SSE4.1 and PCLMULQDQ. This GCP example matches [`deploy/gcp-vm-setup.sh`](../deploy/gcp-vm-setup.sh):
-
-```bash
-export GCP_PROJECT="your-gcp-project-id"
-export GCP_ZONE="us-central1-a"
-
-gcloud compute instances create noid-cloud-vm \
-  --project="${GCP_PROJECT}" \
-  --zone="${GCP_ZONE}" \
-  --machine-type="n2-standard-4" \
-  --image-family="ubuntu-2404-lts-amd64" \
-  --image-project="ubuntu-os-cloud" \
-  --boot-disk-size="100GB" \
-  --tags="noid-cloud-http"
-
-gcloud compute firewall-rules create noid-cloud-allow-web \
-  --project="${GCP_PROJECT}" \
-  --allow="tcp:80,tcp:443,udp:443" \
-  --target-tags="noid-cloud-http" \
-  --description="Allow HTTP/HTTPS/HTTP3 to Caddy only (never 8080, 9601, or 9602)"
-```
+Provision an `x86_64` Ubuntu 24.04 LTS VM with SSE4.1 and PCLMULQDQ and configure your host/provider firewall to allow only `22/tcp` (SSH), `80/tcp`, `443/tcp`, and `443/udp` (Caddy). Keep ports `8080`, `9601`, and `9602` private.
 
 Point your DNS `A` record (`DOMAIN`) to the VM's external IP before starting Caddy so Let's Encrypt ACME validation succeeds.
 
@@ -207,7 +186,7 @@ cp deploy/.env.example deploy/.env
 chmod 0600 deploy/.env
 ```
 
-[`deploy/gcp-vm-setup.sh`](../deploy/gcp-vm-setup.sh) validates these required fields:
+[`deploy/vm-setup.sh`](../deploy/vm-setup.sh) validates these required fields:
 
 - `DOMAIN` (non-placeholder public hostname)
 - `TLS_EMAIL` (non-placeholder Let's Encrypt email)
@@ -222,10 +201,10 @@ Also recommended: `ALLOWED_ORIGINS` (your hosted Clause IDE origin, with no trai
 Run the idempotent setup script:
 
 ```bash
-./deploy/gcp-vm-setup.sh
+./deploy/vm-setup.sh
 ```
 
-[`deploy/gcp-vm-setup.sh`](../deploy/gcp-vm-setup.sh) runs these steps in order:
+[`deploy/vm-setup.sh`](../deploy/vm-setup.sh) runs these steps in order:
 
 1. Installs Docker Engine and the Docker Compose plugin if they are missing.
 2. Creates `deploy/.env` (`0600`) from [`deploy/.env.example`](../deploy/.env.example) if it does not exist yet.

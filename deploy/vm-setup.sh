@@ -1,26 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Ubuntu VM setup script for Pylon on Google Cloud Compute Engine.
+# Idempotent Ubuntu VM setup script for Pylon (Docker Compose + Caddy).
 #
-# Example GCP provisioning (run from your workstation with gcloud):
-#   export GCP_PROJECT="your-gcp-project-id"
-#   export GCP_ZONE="us-central1-a"
-#   gcloud compute instances create noid-cloud-vm \
-#     --project="${GCP_PROJECT}" \
-#     --zone="${GCP_ZONE}" \
-#     --machine-type="n2-standard-4" \
-#     --image-family="ubuntu-2404-lts-amd64" \
-#     --image-project="ubuntu-os-cloud" \
-#     --boot-disk-size="100GB" \
-#     --tags="noid-cloud-http"
-#   gcloud compute firewall-rules create noid-cloud-allow-web \
-#     --project="${GCP_PROJECT}" \
-#     --allow="tcp:80,tcp:443,udp:443" \
-#     --target-tags="noid-cloud-http" \
-#     --description="Allow HTTP/HTTPS/HTTP3 to Caddy only (never 8080, 9601, or 9602)"
-#
-# Note: Choose an x86-64 machine family with SSE4.1 + PCLMULQDQ (e.g. N2/C3/E2).
+# Note: Choose an x86-64 host with SSE4.1 + PCLMULQDQ.
+# Allow inbound 22/tcp (SSH), 80/tcp, 443/tcp, and 443/udp (Caddy) only.
 # Tenant RPC ports (9601/9602) and control-plane port (8080) must stay private.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,7 +167,7 @@ main() {
   if ! hw_output="$(docker_cmd run --rm --entrypoint parano1d "${parano1d_image}" --check-hardware 2>&1)"; then
     err "parano1d hardware check failed on this VM."
     printf '%s\n' "${hw_output}" >&2
-    err "Use an x86-64 instance supporting SSE4.1 + PCLMULQDQ (e.g., GCP N2/C3) or ARM64 with NEON + PMULL."
+    err "Use an x86-64 instance supporting SSE4.1 + PCLMULQDQ or ARM64 with NEON + PMULL."
     exit 1
   fi
   printf '%s\n' "${hw_output}"
@@ -236,7 +220,7 @@ main() {
     if [[ "${auth_mode}" == "supabase" ]]; then
       err "Before first boot, apply supabase/migrations/{001_init.sql,002_shared_api_keys.sql,003_rpc_allowed_origins.sql} to your Supabase Postgres project."
     fi
-    err "Then re-run: ${SCRIPT_DIR}/gcp-vm-setup.sh"
+    err "Then re-run: ${SCRIPT_DIR}/vm-setup.sh"
     exit 1
   fi
 

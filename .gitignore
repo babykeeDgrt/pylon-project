@@ -1,6 +1,5 @@
 node_modules/
 dist/
-supabase/
 build/
 .svelte-kit/
 *.db
@@ -16,5 +15,3 @@ coverage/
 .DS_Store
 private
 
-# remove later 
-examples/
