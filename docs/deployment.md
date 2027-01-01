@@ -47,8 +47,32 @@ When running with `AUTH_MODE=supabase`, apply all migrations in [`supabase/migra
 | 1 | [`001_init.sql`](../supabase/migrations/001_init.sql) | Creates `public.nodes`, `public.node_metrics`, and `public.billing_events`; adds `nodes_one_live_per_user_idx` (partial unique index enforcing one non-`deleted` node per `user_id`), `nodes_user_id_idx`, `nodes_status_idx`, `nodes_due_suspend_idx`, `nodes_due_delete_idx`, and `billing_events_user_created_idx`; adds the `public.set_updated_at()` trigger on `public.nodes`; enables RLS with owner-scoped read-only `SELECT` policies for `authenticated`; grants column-level `SELECT` on safe `public.nodes` columns only (withholding `container_id`, `volume_name`, `internal_host`, `token_hash`, `encrypted_meta`); grants `ALL` to `service_role`. |
 | 2 | [`002_shared_api_keys.sql`](../supabase/migrations/002_shared_api_keys.sql) | Creates `public.shared_api_keys` (SHA-256 `key_hash`, display `key_prefix`, `rate_limit_rpm` default `120`, `last_used_at`, soft-revocation `revoked_at`); adds `shared_api_keys_user_created_idx` and partial index `shared_api_keys_active_hash_idx` (`where revoked_at is null`); enables RLS with owner-scoped `SELECT` for `authenticated`; grants column-level `SELECT` withholding `key_hash`; grants `ALL` to `service_role`. |
 | 3 | [`003_rpc_allowed_origins.sql`](../supabase/migrations/003_rpc_allowed_origins.sql) | Adds `allowed_origins text[] not null default '{}'::text[]` with `cardinality(allowed_origins) <= 10` check constraints to `public.shared_api_keys` and `public.nodes`; extends column-level `SELECT` grants on `allowed_origins` to `authenticated` without granting table-level `SELECT`. |
+| 4 | [`004_webhooks.sql`](../supabase/migrations/004_webhooks.sql) | Creates `public.webhook_subscriptions`, `public.webhook_deliveries`, and `public.webhook_cursor`, with indexes, RLS, and grants described in "Webhook tables (`004_webhooks.sql`)" below. |
 
 > Security note: Never add table-level `GRANT SELECT` to `authenticated` on `public.nodes` or `public.shared_api_keys`. Doing so overrides the column-level restrictions and exposes `token_hash`, `encrypted_meta`, and `key_hash` through PostgREST.
+> Security note (webhooks): Never add a table-level `GRANT SELECT` on `public.webhook_subscriptions` to `authenticated`. It would expose `secret_enc` (the AES-256-GCM encrypted signing secret). `public.webhook_cursor` has no client-role access at all.
+
+### Webhook tables (`004_webhooks.sql`)
+
+The migration runs in one transaction (`begin; ... commit;`).
+
+| Table | Columns | Indexes |
+| :--- | :--- | :--- |
+| `public.webhook_subscriptions` | `id uuid` (primary key, `gen_random_uuid()`), `owner_id uuid not null` (references `auth.users (id)` on delete cascade), `url text not null` (length `1..2048`), `secret_enc text not null`, `event_types text[] not null` (default `'{}'`, cardinality `1..32`), `active boolean not null default true`, `consecutive_failures integer not null default 0` (`>= 0`), `paused_reason text`, `created_at`, `updated_at` (`timestamptz`, default `now()`) | `webhook_subscriptions_owner_created_idx` on `(owner_id, created_at desc)`; `webhook_subscriptions_active_idx` on `(id)` where `active = true` |
+| `public.webhook_deliveries` | `id uuid` (primary key, `gen_random_uuid()`), `subscription_id uuid not null` (references `public.webhook_subscriptions (id)` on delete cascade), `event_seq bigint not null default 0` (`>= 0`), `event_id text not null` (length `1..256`), `event_type text not null` (length `1..128`), `payload_json text not null` (raw JSON string, preserves lossless u64 integers), `status text not null default 'pending'` (one of `pending`, `delivered`, `dead`), `attempts integer not null default 0` (`>= 0`), `next_retry_at timestamptz not null default now()`, `last_status_code integer`, `last_error text`, `created_at`, `updated_at` (`timestamptz`, default `now()`) | `webhook_deliveries_sub_event_idx`, unique on `(subscription_id, event_id)` (idempotent fan-out guard); `webhook_deliveries_sub_created_idx` on `(subscription_id, created_at desc)`; `webhook_deliveries_pending_due_idx` on `(next_retry_at)` where `status = 'pending'` |
+| `public.webhook_cursor` | `id text` (primary key), `last_seq bigint not null default 0` (`>= 0`), `updated_at timestamptz not null default now()` | primary key only |
+
+The control-plane webhook worker stores its position in the indexer event stream in the `webhook_cursor` row with `id = 'default'` (`DEFAULT_CURSOR_ID`).
+
+RLS and grants:
+
+- RLS is enabled on all three tables.
+- Policy `webhook_subscriptions_select_own` (`for select to authenticated`): `(select auth.uid()) = owner_id`.
+- Policy `webhook_deliveries_select_own` (`for select to authenticated`): allowed when the parent subscription has `owner_id = (select auth.uid())`.
+- `webhook_cursor` has RLS enabled and no policies, so client roles cannot read or write it.
+- All privileges on the three tables are revoked from `public`, `anon`, and `authenticated`, and `SELECT (secret_enc)` on `webhook_subscriptions` is revoked explicitly.
+- `authenticated` receives column-level `SELECT` on `webhook_subscriptions (id, owner_id, url, event_types, active, consecutive_failures, paused_reason, created_at, updated_at)`, which excludes `secret_enc`, and table-level `SELECT` on `webhook_deliveries`.
+- `service_role` receives `GRANT ALL` on `webhook_subscriptions`, `webhook_deliveries`, and `webhook_cursor`. The control plane performs all writes through `service_role`.
 
 ## 3. Environment variables reference
 
@@ -89,6 +113,38 @@ These variables reflect [`apps/control-plane/src/config.ts`](../apps/control-pla
 | `SHARED_POOL_SIZE` | `1` | `${SHARED_POOL_SIZE:-2}` | Integer `0..16`. Count of Docker-managed shared pool containers (`parano1d-shared-pool-<n>`). Ignored when `SHARED_POOL_URLS` is set; `0` disables Docker-managed pool nodes. |
 | `SHARED_POOL_URLS` | `[]` (unset) | `${SHARED_POOL_URLS:-}` | Comma-separated `http://` or `https://` URLs for externally managed pool nodes. Rejects whitespace, non-HTTP(S) schemes, missing hostnames, embedded credentials, query strings, and `#` fragments; strips trailing slashes. |
 | `SHARED_POOL_POLL_INTERVAL_MS` | `12000` | `${SHARED_POOL_POLL_INTERVAL_MS:-12000}` | Integer `1000..120000` ms. Interval for shared-pool health and tip-height polling. |
+
+### Indexer and webhook variables
+
+The `indexer` service ([`apps/indexer/Dockerfile.indexer`](../apps/indexer/Dockerfile.indexer), [`apps/indexer/src/config.ts`](../apps/indexer/src/config.ts)) is an internal companion service. In [`deploy/docker-compose.prod.yml`](../deploy/docker-compose.prod.yml) it exposes `8090` on `noid-cloud-net` only (no host port), stores SQLite data at `/data/indexer.db` on the `indexer_data` volume, and has a Docker healthcheck on `GET /health` (`interval: 15s`, `timeout: 5s`, `start_period: 20s`, `retries: 5`). Compose sets `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=8090`, `INDEXER_DB_PATH`, and `INDEXER_RPC_URLS`. The other variables below use the code defaults unless you add them to the compose `environment:` block. Invalid values throw at startup.
+
+| Variable | Default | Notes |
+| :--- | :--- | :--- |
+| `HOST` | `0.0.0.0` | Indexer bind address. |
+| `PORT` | `8090` | Integer `1..65535`. |
+| `INDEXER_DB_PATH` | `/data/indexer.db` | SQLite file path. |
+| `INDEXER_RPC_URLS` | `${INDEXER_RPC_URLS:-${SHARED_POOL_URLS:-http://parano1d-shared-pool-1:9602,http://parano1d-shared-pool-2:9602}}` in Compose | Comma-separated `http://` or `https://` upstream RPC URLs (at least one). Falls back to `SHARED_POOL_URLS`, then to the two default shared pool containers. |
+| `INDEXER_RPC_TIMEOUT_MS` | `10000` | Integer `500..120000`. |
+| `INDEXER_MEMPOOL_POLL_MS` | `1500` | Integer `200..60000`. |
+| `INDEXER_BLOCK_POLL_MS` | `2500` | Integer `200..60000`. |
+| `INDEXER_BACKFILL_INTERVAL_MS` | `1000` | Integer `100..60000`. |
+| `INDEXER_BACKFILL_BATCH_SIZE` | `5` | Integer `1..50`. |
+| `INDEXER_MEMPOOL_CONCURRENCY` | `4` | Integer `1..16`. |
+| `INDEXER_EVICTION_GRACE_MS` | `600000` | Integer `1000..86400000`. |
+| `INDEXER_STALE_POLL_MS` | `60000` | Integer `5000..600000`. |
+| `INDEXER_HEALTH_MAX_LAG_BLOCKS` | `20` | Integer `1..41`. |
+| `INDEXER_EVENT_MAX_ROWS` | `500000` | Integer `1000..10000000`. |
+| `INDEXER_EVENT_PRUNE_INTERVAL_MS` | `3600000` | Integer `60000..86400000`. |
+
+The retention window (`42` blocks) and finality depth (`18` blocks) are fixed in code and have no environment variable.
+
+Control-plane variable:
+
+| Variable | Default | Notes |
+| :--- | :--- | :--- |
+| `INDEXER_URL` | unset in `config.ts`; `${INDEXER_URL:-http://indexer:8090}` in prod Compose | Optional base URL of the indexer (trailing slashes are stripped). When set, the control plane mounts the indexer routes and `GET /v1/stream`, and starts the webhook worker, which polls `${INDEXER_URL}/events`. When unset, none of these start. |
+
+The webhook worker has no environment variables. It uses code defaults: poll interval `5000` ms, delivery timeout `10000` ms, fetch limit `100`, `6` max attempts, and a circuit breaker that pauses a subscription after `10` consecutive failures.
 
 ### Removed mock-mode variables (fail-closed startup rejection)
 
@@ -141,6 +197,8 @@ These variables reflect [`apps/control-plane/src/config.ts`](../apps/control-pla
 | `HTTP_SERVER_HEADERS_TIMEOUT_MS` | `66s` (`66_000` ms) | [`apps/control-plane/src/index.ts`](../apps/control-plane/src/index.ts) | Node HTTP server `headersTimeout` (strictly greater than `keepAliveTimeout`). |
 | Caddy `transport http { keepalive }` | `60s` | [`deploy/Caddyfile`](../deploy/Caddyfile) | Kept strictly below Node's `65s` `keepAliveTimeout` (`caddy:2.11-alpine`) to prevent `502` connection-close races. |
 | Caddy `flush_interval` (`/api/nodes/*/backup`) | `-1` (unbuffered) | [`deploy/Caddyfile`](../deploy/Caddyfile) | Disables proxy response buffering for streaming `.tar.gz` node backups. |
+| Caddy `flush_interval` (`/v1/stream`) | `-1` (unbuffered) | [`deploy/Caddyfile`](../deploy/Caddyfile) | Disables proxy response buffering for Server-Sent Events. The control plane sets `Cache-Control: no-cache, no-transform` on the stream response. |
+| Caddy `encode` scope | `@compressible not path /v1/stream /api/nodes/*/backup`, then `encode @compressible zstd gzip` | [`deploy/Caddyfile`](../deploy/Caddyfile) | Compression applies to every path except the SSE stream and node backups, so Caddy never compresses or buffers those two responses. |
 | Caddy `request_body { max_size }` | `3MB` | [`deploy/Caddyfile`](../deploy/Caddyfile) | Exceeds `MAX_RPC_BODY_BYTES` (`2,237,632` bytes) so oversized requests reach the control plane and return structured HTTP `413` / JSON-RPC `-32095` errors. |
 | Control-plane `stop_grace_period` | `60s` | [`deploy/docker-compose.prod.yml`](../deploy/docker-compose.prod.yml) | Gives in-flight `docker stop -t 30` and key seal/unseal operations time to finish on redeploy. |
 | Control-plane Docker `HEALTHCHECK` | `interval: 15s`, `timeout: 5s`, `start_period: 20s`, `retries: 5` | [`deploy/docker-compose.prod.yml`](../deploy/docker-compose.prod.yml) | Polls `http://127.0.0.1:8080/health`; Caddy's `depends_on` waits for `service_healthy`. |
@@ -159,6 +217,10 @@ In [`docker/parano1d-node/entrypoint.sh`](../docker/parano1d-node/entrypoint.sh)
 
 In [`apps/control-plane/src/shared-pool/pool.ts`](../apps/control-plane/src/shared-pool/pool.ts), Docker-managed pool containers are named `parano1d-shared-pool-<n>` with volumes `noid-shared-pool-<n>`. A pool node is marked `healthy` and routable only when it is reachable, has `peers >= 1` (`SHARED_POOL_MIN_PEERS`), has `highestTip - tipHeight <= 2` (`SHARED_POOL_MAX_TIP_LAG_BLOCKS`), and has `synced !== false`. If container creation fails at startup, the control plane logs a warning and continues booting so the API stays reachable.
 
+#### Webhook cursor persistence
+
+The SQLite store (`AUTH_MODE=local-test`) advances the cursor monotonically: `setCursor` upserts with `last_seq = MAX(webhook_cursor.last_seq, excluded.last_seq)`, and only updates `updated_at` when the new value is not lower. The Supabase store's `setCursor` is currently an unconditional upsert on `webhook_cursor (id)`, so a lower value overwrites a higher one. This is safe with a single control-plane instance, which is the supported deployment. Running several control-plane replicas against one Supabase project needs a monotonic update first (an RPC, or an update that uses `GREATEST(last_seq, new_value)`).
+
 #### Streaming backups and CPU isolation
 
 Full backups (`?include_wallet=1`) exclude `mdbx.dat`, `mdbx.lck`, and snapshot staging directories (`BACKUP_FULL_EXCLUDES`) because chain state resyncs from snapshots. For active nodes, uncompressed tar streams out of the container and compresses on the host at gzip level 1 so compression does not compete with `parano1d` inside its `1`-CPU quota. For suspended nodes, `wallet.key.enc` and `p2p_identity.key.enc` are decrypted in memory directly into the outgoing gzip stream without writing plaintext keys to disk.
@@ -175,7 +237,7 @@ Point your DNS `A` record (`DOMAIN`) to the VM's external IP before starting Cad
 
 ### 2. Apply Supabase migrations
 
-Run [`001_init.sql`](../supabase/migrations/001_init.sql), [`002_shared_api_keys.sql`](../supabase/migrations/002_shared_api_keys.sql), and [`003_rpc_allowed_origins.sql`](../supabase/migrations/003_rpc_allowed_origins.sql) in order against your Supabase Postgres database.
+Run [`001_init.sql`](../supabase/migrations/001_init.sql), [`002_shared_api_keys.sql`](../supabase/migrations/002_shared_api_keys.sql), [`003_rpc_allowed_origins.sql`](../supabase/migrations/003_rpc_allowed_origins.sql), and [`004_webhooks.sql`](../supabase/migrations/004_webhooks.sql) in order against your Supabase Postgres database.
 
 ### 3. Configure `deploy/.env`
 
@@ -218,7 +280,7 @@ Run the idempotent setup script:
 
 Container isolation in [`deploy/docker-compose.prod.yml`](../deploy/docker-compose.prod.yml) and [`deploy/Caddyfile`](../deploy/Caddyfile) separates the stack by network:
 
-- `caddy` (`caddy:2.11-alpine`) publishes `80:80`, `443:443`, and `443:443/udp`, and attaches only to the `proxy` bridge network so it never shares a network with tenant containers. It terminates TLS, enables `zstd` and `gzip`, sets security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, and strips `Server`), enforces the `3MB` request body limit, streams `/api/nodes/*/backup` with `flush_interval -1`, and proxies to `control-plane:8080` with `keepalive 60s`.
+- `caddy` (`caddy:2.11-alpine`) publishes `80:80`, `443:443`, and `443:443/udp`, and attaches only to the `proxy` bridge network so it never shares a network with tenant containers. It terminates TLS, enables `zstd` and `gzip` for all paths except `/v1/stream` and `/api/nodes/*/backup`, sets security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, and strips `Server`), enforces the `3MB` request body limit, streams `/api/nodes/*/backup` and `/v1/stream` with `flush_interval -1`, and proxies to `control-plane:8080` with `transport http { keepalive 60s }`.
 - `control-plane` ([`deploy/Dockerfile.control-plane`](../deploy/Dockerfile.control-plane)) exposes `8080` internally with no host ports, mounts `/var/run/docker.sock` and `control_plane_data:/data`, and joins both `proxy` and `noid-cloud-net`.
 - Tenant and shared-pool containers (`parano1d-<nodeId>` and `parano1d-shared-pool-<n>`) attach to `noid-cloud-net` (a standard non-internal bridge for outbound P2P `:9600`) with no published host ports. Only `control-plane` can reach them at `<container-ip>:9602`.
 
@@ -230,3 +292,21 @@ curl -fsS "https://${DOMAIN}/health"
 ```
 
 `GET /health` returns HTTP `200` with `{"status":"ok","db":"ok","hardwareCheck":"pass",...}` when healthy, or HTTP `503` if database connectivity fails (`db: "error"`) or the hardware gate fails (`hardwareCheck: "fail"`).
+
+### 6. Post-deploy verification
+
+Run these checks after the stack is live. They are not part of `vm-setup.sh`.
+
+#### Supabase Postgres parity check
+
+After `control-plane` points at the live Supabase project with `004_webhooks.sql` applied, create a webhook through the API, send a test ping, then restart the `control-plane` container. Confirm that reads and writes by `service_role` on `secret_enc`, the delivery rows, and `webhook_cursor` (`id = 'default'`) complete with no RLS or column-grant errors in the control-plane logs, and that the cursor value is still present after the restart.
+
+#### Live Caddy flush check
+
+`caddy validate` checks syntax only. It does not show runtime buffering. With a shared API key, run:
+
+```bash
+curl -N -H "Authorization: Bearer pyl_sk_..." "https://${DOMAIN}/v1/stream"
+```
+
+`: keepalive` comments and the first live block event should print as they arrive. If output is delayed or arrives in bursts, check for proxy or compression buffering in front of the control plane.

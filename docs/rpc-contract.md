@@ -166,3 +166,167 @@ Gateway-only codes occupy `-32091` through `-32099` and always return with HTTP 
 Any HTTP `200` response from an upstream `parano1d` node (including JSON-RPC `error` responses carrying `-32000`, `-32001`, `-32002`, `-32003`, `-32011`, `-32041`, or standard `-32601`, `-32602`, `-32603`) passes through to the caller verbatim, with its original body and HTTP `200` status unchanged. Pylon never rewrites these responses and never retries them during `/v1/rpc` failover.
 
 Clients must guard Pylon gateway error handling on `httpStatus >= 400` before interpreting `error.code` as a `PYLON_RPC_ERROR_CODES` gateway failure. Treat HTTP `200` payloads with an `error` field strictly as upstream `parano1d` / `noid_rpc` protocol errors.
+
+## 5. Server-Sent Events stream (`GET /v1/stream`)
+
+When `indexerUrl` is configured, Pylon exposes an authenticated SSE proxy at `GET /v1/stream` that forwards to the indexer `GET /stream` without buffering. It uses the same `pyl_sk_` Bearer API key authentication, `allowedOrigins` enforcement, and per-key sliding-window rate limit as `POST /v1/rpc`. If the proxy has no API key store, it returns `503` (`"Stream API key auth is not configured"`).
+
+`OPTIONS /v1/stream` returns `204` with `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Last-Event-ID`, and `Access-Control-Max-Age: 600`. All responses expose `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`, and `X-Indexer-Lossless-Ints` through `Access-Control-Expose-Headers`.
+
+### 5.1 Query parameters and resume
+
+| Parameter | Rule |
+| :--- | :--- |
+| `since_seq` | Non-negative integer. A non-numeric value returns `400` (`"since_seq must be a non-negative integer"`). |
+| `types` | Event type filter, applied by the indexer. |
+| `raw_ints` | `1` sends integers as raw unquoted JSON numbers. Any other value quotes unsafe integers. |
+
+The proxy forwards only these three keys, and only when non-empty. It also forwards a non-empty `Last-Event-ID` request header. The indexer uses `since_seq` when it is present and non-empty, and falls back to `Last-Event-ID` otherwise. Each event frame carries `id: <seq>`, so a client that reconnects with the last received `id` resumes after that event.
+
+### 5.2 Response
+
+| Header | Value |
+| :--- | :--- |
+| `Content-Type` | `text/event-stream; charset=utf-8` |
+| `Cache-Control` | `no-cache, no-transform` |
+| `Connection` | `keep-alive` |
+| `X-Accel-Buffering` | `no` |
+| `X-Indexer-Lossless-Ints` | `quoted` (default) or `raw` (`raw_ints=1`) |
+
+Event frames have the form `id: <seq>`, `event: <type>`, `data: <single-line JSON>`. By default, integers above `Number.MAX_SAFE_INTEGER` in `data` are quoted as decimal strings so `JSON.parse` does not round them. The indexer also writes a `: keepalive` comment frame on an interval while the stream is idle. Clients should ignore lines that start with `:`.
+
+Proxy errors: `401` (`"Missing or malformed API key"` or `"Invalid or revoked API key"`), `403` (origin denied), `429` (`"Rate limit exceeded"` with `retryAfterSeconds`), `503` (`"Indexer stream unavailable"`, including an upstream redirect with `reason: "redirect_rejected"`), and `502` when the indexer returns a non-2xx status. Closing the client connection aborts the upstream request.
+
+### 5.3 Ordering guarantee in the indexer
+
+The indexer `/stream` handler registers its live event listener before it reads any backlog. It then replays stored events from SQLite in bounded batches while buffering events that arrive during the replay. After replay it flushes the buffer. Every send is gated by `seq <= lastSentSeq`, so an event committed while the backlog query runs is neither dropped nor delivered twice.
+
+> Browser `EventSource` limitation: Standard browser `new EventSource(url)` cannot send custom `Authorization` headers, so connecting it directly to `GET /v1/stream` fails with HTTP `401` (`"Missing or malformed API key"`). Do not wire `EventSource` to `/v1/stream`. Use `fetch()` streaming with `ReadableStream` instead, or keep the API key behind your own server-side proxy.
+
+The web console generates a ready-made snippet with `buildStreamFetchSnippet(streamUrl, apiKey)` in `apps/web/src/lib/format.ts`. The example below is a fuller version.
+
+### `fetch()` streaming example (browser or Node.js)
+
+```ts
+const controller = new AbortController();
+
+async function streamEvents(
+  baseUrl: string,
+  apiKey: string, // pyl_sk_...
+  options: { lastEventId?: string; sinceSeq?: number; types?: string } = {},
+) {
+  const url = new URL('/v1/stream', baseUrl);
+  if (options.sinceSeq !== undefined) url.searchParams.set('since_seq', String(options.sinceSeq));
+  if (options.types) url.searchParams.set('types', options.types);
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${apiKey}`,
+    Accept: 'text/event-stream',
+  };
+  if (options.lastEventId) {
+    headers['Last-Event-ID'] = options.lastEventId;
+  }
+
+  const res = await fetch(url, {
+    method: 'GET',
+    headers,
+    signal: controller.signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Stream failed with HTTP ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() ?? '';
+
+      for (const frame of frames) {
+        if (!frame || frame.startsWith(':')) continue; // skip keepalives
+        let id: string | undefined;
+        const dataLines: string[] = [];
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('id:')) id = line.slice(3).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length > 0) {
+          console.log({ id, data: dataLines.join('\n') });
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// Call controller.abort() to cleanly close the stream and abort the upstream request.
+```
+
+### 5.4 Indexer read endpoints
+
+When `indexerUrl` is configured, the control plane also proxies indexer reads. Responses are forwarded verbatim, so `u64` values keep full precision. `Authorization` and `Origin` are stripped before forwarding.
+
+| Route | Auth |
+| :--- | :--- |
+| `GET /v1/indexer/status`, `/blocks`, `/blocks/:heightOrHash`, `/tx/:txid`, `/txs`, `/contracts/openings/:txidOrOpeningHash`, `/mempool` | `Authorization: Bearer pyl_sk_<secret>`, per-key `allowedOrigins`, per-key rate limit |
+| `POST /v1/indexer/receipts/verify` | Same as above |
+| `GET /api/public/indexer/status`, `/api/public/indexer/proof/:query` | None, rate limited per IP |
+| `POST /api/public/indexer/receipts/verify` | None, rate limited per IP with a separate verify limiter |
+
+`OPTIONS /v1/indexer/*` and `OPTIONS /api/public/indexer/*` handle CORS preflight.
+
+## 6. Webhooks
+
+Webhooks push indexer events to an HTTPS URL. The control plane worker polls the indexer, stores one delivery per matching subscription, and sends signed `POST` requests.
+
+### 6.1 Management API
+
+All routes are under `/api/webhooks`, require user authentication (`userAuth`), are IP rate limited, and support CORS for `GET, POST, PATCH, DELETE, OPTIONS` with `Authorization` and `Content-Type`. Every subscription is scoped to its owner. An invalid UUID or a webhook owned by someone else returns `404` (`"Webhook not found"`).
+
+| Route | Behavior |
+| :--- | :--- |
+| `GET /api/webhooks` | `200` `{ webhooks }`. |
+| `POST /api/webhooks` | Body `{ url, eventTypes }` (`event_types` is also accepted). Returns `201` `{ webhook, secret }`. The plaintext `whsec_` secret is returned only in this response and is encrypted at rest. |
+| `PATCH /api/webhooks/:id` | Body with at least one of `url`, `eventTypes`, `active`. Setting `active: true` resets `consecutiveFailures` and `pausedReason`. Returns `200` `{ webhook }`. |
+| `DELETE /api/webhooks/:id` | `200` `{ id, deleted: true }`. |
+| `GET /api/webhooks/:id/deliveries` | Optional `limit` (default `50`, clamped to `1..100`). Returns `200` `{ deliveries }`. |
+| `POST /api/webhooks/:id/test` | Enqueues a `webhook.test` delivery (`eventSeq: 0`). Returns `202` `{ delivery }`. |
+
+Validation: `url` is checked by `validateWebhookUrl` (maximum `2048` characters, blocked private and metadata hosts), `eventTypes` must hold `1..32` unique entries matching `*` or a lowercase dotted name such as `block.new`. Invalid input returns `400`, an oversized body `413`, and a store failure `500`. The worker resolves the destination again before each delivery and rejects non-public addresses.
+
+### 6.2 Delivery request and signature
+
+Each delivery is a `POST` to the subscription URL with `redirect: "manual"` (a `3xx` counts as a failure) and a `10_000 ms` timeout. The body is the event JSON (`seq`, `event_id`, `type`, `payload`, `created_at`, and other indexer fields).
+
+| Header | Value |
+| :--- | :--- |
+| `Content-Type` | `application/json` |
+| `X-Pylon-Signature` | `t=<unix seconds>,v1=<hex>` |
+| `X-Pylon-Event-Id` | Event ID |
+| `X-Pylon-Event-Type` | Event type |
+| `X-Pylon-Timestamp` | Unix seconds, equal to `t` |
+
+The signature is `HMAC-SHA256(secret, "<t>." + rawBody)` as lowercase hex, using the full `whsec_...` string as the key and the exact UTF-8 body bytes. Receivers should verify against the raw body before parsing, compare in constant time, and reject timestamps more than `300` seconds from the current time (`DEFAULT_SIGNATURE_TOLERANCE_SEC`). `verifyWebhookSignature` in `apps/control-plane/src/webhooks/signing.ts` implements this and accepts multiple `v1` values. A `2xx` response marks the delivery delivered.
+
+### 6.3 Event polling and lossless integers
+
+The worker calls `GET ${indexerUrl}/events?since_seq=<cursor>&limit=<n>` every `5_000 ms` (default batch `100`). It parses the response with `parseJsonLosslessU64`, which keeps any integer above `Number.MAX_SAFE_INTEGER` (and `balance_micronoid` values) as a canonical decimal string. The payload is then built with `JSON.stringify(event)` and signed, so receivers see the same exact `u64` strings and the signature covers them. Events are filtered per subscription (`*` matches all types). Enqueueing is idempotent per `(subscription_id, event_id)`.
+
+### 6.4 Retry, dead letters, and cursor
+
+| Rule | Value |
+| :--- | :--- |
+| Backoff after failure 1 to 5 | `10s`, `1m`, `5m`, `30m`, `2h` |
+| Maximum attempts | `6`. The sixth failure marks the delivery `dead`. |
+| Circuit breaker | After `10` consecutive failures the subscription is set `active: false` with `pausedReason` `Auto-paused after <n> consecutive delivery failures`. A successful delivery resets the counter. |
+| Paused or deleted subscription | Pending deliveries are marked `dead`, except `webhook.test`. |
+
+The fan-out cursor is the `webhook_cursor` row (`id` `default`, column `last_seq`). It advances to the highest `seq` of each polled batch after the deliveries are enqueued. The SQLite store updates it with `last_seq = MAX(existing, new)`, so it never moves backward. The Supabase store uses an unconditional `upsert` on `id` and sets the value as given.
