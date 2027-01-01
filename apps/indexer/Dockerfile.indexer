@@ -1,0 +1,76 @@
+# syntax=docker/dockerfile:1
+
+FROM node:24-bookworm-slim AS base
+
+ENV PNPM_HOME=/pnpm
+ENV PATH="${PNPM_HOME}:${PATH}"
+
+RUN npm install -g pnpm@11.8.0
+
+WORKDIR /app
+
+# ---------------------------------------------------------------------------
+# Stage 1: Install workspace deps & build shared + indexer
+# ---------------------------------------------------------------------------
+FROM base AS builder
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/shared/package.json ./packages/shared/
+COPY apps/indexer/package.json ./apps/indexer/
+
+RUN pnpm install --frozen-lockfile \
+  --filter @noid-cloud/shared \
+  --filter @noid-cloud/indexer
+
+COPY packages/shared ./packages/shared
+COPY apps/indexer ./apps/indexer
+
+RUN pnpm --filter @noid-cloud/shared build \
+  && pnpm --filter @noid-cloud/indexer build
+
+# ---------------------------------------------------------------------------
+# Stage 2: Production-only node_modules for shared + indexer
+# ---------------------------------------------------------------------------
+FROM base AS prod-deps
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/shared/package.json ./packages/shared/
+COPY apps/indexer/package.json ./apps/indexer/
+
+RUN pnpm install --prod --frozen-lockfile \
+  --filter @noid-cloud/shared \
+  --filter @noid-cloud/indexer
+
+# ---------------------------------------------------------------------------
+# Stage 3: Minimal runtime image (no docker.sock, no wallet keys)
+# ---------------------------------------------------------------------------
+FROM node:24-bookworm-slim AS runtime
+
+WORKDIR /app
+
+COPY package.json pnpm-workspace.yaml ./
+COPY --from=prod-deps /app/node_modules ./node_modules
+# @noid-cloud/shared has no runtime dependencies, so it has no prod node_modules dir.
+COPY --from=prod-deps /app/apps/indexer/node_modules ./apps/indexer/node_modules
+
+COPY --from=builder /app/packages/shared/package.json ./packages/shared/
+COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder /app/apps/indexer/package.json ./apps/indexer/
+COPY --from=builder /app/apps/indexer/dist ./apps/indexer/dist
+
+RUN mkdir -p /data && chmod 0700 /data
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=8090 \
+    INDEXER_DB_PATH=/data/indexer.db
+
+VOLUME ["/data"]
+
+# Internal Compose network port only — never publish directly to host; proxy via control-plane.
+EXPOSE 8090
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || '8090') + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "apps/indexer/dist/index.js"]
