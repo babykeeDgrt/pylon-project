@@ -10,6 +10,7 @@ import { createAdminRoute, type AdminRouteDeps } from './routes/admin.js';
 import { createAuthRoute } from './routes/auth.js';
 import { createConfigRoute } from './routes/config.js';
 import { createHealthRoute } from './routes/health.js';
+import { createIndexerRoute } from './routes/indexer.js';
 import { createNodesRoute, type NodesRouteDeps } from './routes/nodes.js';
 import { createRpcRoute, type RpcRouteDeps } from './routes/rpc.js';
 import { createSharedPoolRoute } from './routes/shared-pool.js';
@@ -241,6 +242,23 @@ export function createFullApp(deps: FullAppDependencies): Hono {
             keyLimiter: deps.sharedKeyLimiter,
             fetchImpl: deps.fetchImpl,
             now: deps.now,
+          }),
+        );
+      }
+
+      if (ctx.config.indexerUrl) {
+        app.route(
+          '/',
+          createIndexerRoute({
+            indexerUrl: ctx.config.indexerUrl,
+            config: ctx.config,
+            sharedKeysRepo: deps.sharedKeysRepo,
+            keyLimiter: deps.sharedKeyLimiter,
+            fetchImpl: deps.fetchImpl,
+            now: deps.now,
+            getClientIp: deps.getClientIp,
+            trustProxy,
+            trustedProxyHops,
           }),
         );
       }
