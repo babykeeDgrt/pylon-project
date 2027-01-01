@@ -12,28 +12,32 @@ import {
 	extractProofOpening,
 	formatIntegerString,
 	getIndexerHealthDisplay,
+	getIndexerLag,
 	getProofWindowBadge,
 	toBool,
 	truncateHex
 } from './indexer-helpers';
 
 const SAMPLE_STATUS: PublicIndexerStatusResponse = {
+	ok: true,
 	tip_height: 1500,
 	tip_hash: 'a'.repeat(64),
 	finalized_height: 1482,
 	node_highest_tip: 1502,
-	lag: 2,
+	lag_blocks: 2,
 	pruning_cliff_headroom: 40,
 	halted_reason: null,
 	last_mempool_poll: '2027-01-01T12:00:00Z',
 	last_block_poll: '2027-01-01T12:00:00Z',
 	counts: {
 		blocks: 1501,
+		blocks_with_body: 100,
 		txs: 420,
 		openings: 17,
 		receipts: 3,
 		reorgs: 1,
-		gaps: 0
+		gaps: 0,
+		mempool_pending: 2
 	}
 };
 
@@ -41,17 +45,18 @@ const SAMPLE_PROOF: PublicIndexerProofResponse = {
 	query: '1400',
 	kind: 'block',
 	pruned_on_node_estimate: true,
+	body_available: true,
+	tx_count: 2,
 	header: {
 		height: 1400,
 		hash: 'b'.repeat(64),
 		parent_hash: 'c'.repeat(64),
 		state_root: 'd'.repeat(64),
-		history_terminal: 'e'.repeat(64),
-		canonical: 1,
-		finalized: 1,
-		tx_count: 2,
-		body_available: 1
+		history_terminal: null,
+		canonical: true,
+		finalized: true
 	},
+	transactions: [],
 	opening: {
 		txid: 'f'.repeat(64),
 		opening_hash: '1'.repeat(64),
@@ -136,27 +141,28 @@ describe('public indexer API helpers', () => {
 
 		const res = await verifyPublicIndexerReceipt({
 			receipt_hex: 'deadbeef',
-			receipt_kind: 'object'
+			kind: 'object'
 		});
 		expect(res.valid).toBe(true);
 		expect(fetchSpy).toHaveBeenCalledWith(
 			'/api/public/indexer/receipts/verify',
 			expect.objectContaining({
 				method: 'POST',
-				body: JSON.stringify({ receipt_hex: 'deadbeef', receipt_kind: 'object' })
+				body: JSON.stringify({ receipt_hex: 'deadbeef', kind: 'object' })
 			})
 		);
 	});
 });
 
 describe('indexer-helpers', () => {
-	it('computes pruning headroom from server field or 42 - lag', () => {
+	it('computes pruning headroom from server field or 42 - lag_blocks', () => {
+		expect(getIndexerLag(SAMPLE_STATUS)).toBe(2);
 		expect(computePruningHeadroom(SAMPLE_STATUS)).toBe(40);
 		expect(
 			computePruningHeadroom({
 				...SAMPLE_STATUS,
 				pruning_cliff_headroom: null,
-				lag: 7
+				lag_blocks: 7
 			})
 		).toBe(35);
 		expect(computePruningHeadroom(null)).toBeNull();
@@ -172,7 +178,7 @@ describe('indexer-helpers', () => {
 			label: 'Live',
 			tone: 'emerald'
 		});
-		expect(getIndexerHealthDisplay({ ...SAMPLE_STATUS, lag: 25 }, null)).toEqual({
+		expect(getIndexerHealthDisplay({ ...SAMPLE_STATUS, lag_blocks: 25 }, null)).toEqual({
 			label: 'Lagging',
 			tone: 'amber'
 		});

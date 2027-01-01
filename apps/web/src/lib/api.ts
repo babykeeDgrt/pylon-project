@@ -917,21 +917,28 @@ export async function revokeSharedApiKey(
 
 export interface PublicIndexerCounts {
 	blocks: number;
+	blocks_with_body?: number;
 	txs: number;
 	openings: number;
 	receipts: number;
 	reorgs: number;
 	gaps: number;
+	mempool_pending?: number;
 }
 
 export interface PublicIndexerStatusResponse {
+	ok?: boolean;
+	unhealthy_reason?: string | null;
 	tip_height: number | string;
 	tip_hash: string | null;
 	finalized_height: number | string;
 	backfill_height?: number | string;
 	node_highest_tip: number | string | null;
-	lag: number | null;
+	lag_blocks?: number | null;
+	lag?: number | null;
 	pruning_cliff_headroom: number | null;
+	retention_window_blocks?: number;
+	finality_depth_blocks?: number;
 	halted_reason: string | null;
 	last_mempool_poll: string | null;
 	last_block_poll: string | null;
@@ -986,9 +993,12 @@ export interface PublicIndexerProofResponse {
 	query?: string;
 	kind?: 'block' | 'tx' | 'opening' | string;
 	pruned_on_node_estimate: boolean;
+	body_available?: boolean | number;
+	tx_count?: number;
 	header: IndexerHeaderProof | null;
 	block?: Record<string, unknown> | null;
 	tx?: IndexerProofTx | null;
+	transactions?: IndexerProofTx[];
 	txs?: IndexerProofTx[];
 	opening?: IndexerProofOpening | null;
 	receipts?: IndexerProofReceipt[];
@@ -998,7 +1008,7 @@ export interface PublicIndexerProofResponse {
 
 export interface VerifyReceiptRequest {
 	receipt_hex: string;
-	receipt_kind?: 'payment' | 'object';
+	kind?: 'payment' | 'object';
 }
 
 export interface VerifyReceiptResponse {
@@ -1102,7 +1112,7 @@ export async function verifyPublicIndexerReceipt(
 	);
 	const body: VerifyReceiptRequest = {
 		receipt_hex: receiptHex,
-		...(payload.receipt_kind ? { receipt_kind: payload.receipt_kind } : {})
+		...(payload.kind ? { kind: payload.kind } : {})
 	};
 	let response: Response;
 	try {

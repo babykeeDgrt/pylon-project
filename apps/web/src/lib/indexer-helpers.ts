@@ -34,13 +34,25 @@ export function truncateHex(value: string | null | undefined, head = 10, tail = 
 	return `${trimmed.slice(0, head)}…${trimmed.slice(-tail)}`;
 }
 
+export function getIndexerLag(status: PublicIndexerStatusResponse | null): number | null {
+	if (!status) return null;
+	if (typeof status.lag_blocks === 'number' && Number.isFinite(status.lag_blocks)) {
+		return status.lag_blocks;
+	}
+	if (typeof status.lag === 'number' && Number.isFinite(status.lag)) {
+		return status.lag;
+	}
+	return null;
+}
+
 export function computePruningHeadroom(status: PublicIndexerStatusResponse | null): number | null {
 	if (!status) return null;
 	if (typeof status.pruning_cliff_headroom === 'number' && Number.isFinite(status.pruning_cliff_headroom)) {
 		return status.pruning_cliff_headroom;
 	}
-	if (typeof status.lag === 'number' && Number.isFinite(status.lag)) {
-		return PRUNING_WINDOW_BLOCKS - status.lag;
+	const lag = getIndexerLag(status);
+	if (lag !== null) {
+		return PRUNING_WINDOW_BLOCKS - lag;
 	}
 	return null;
 }
@@ -58,7 +70,8 @@ export function getIndexerHealthDisplay(
 	if (status.halted_reason) {
 		return { label: 'Halted', tone: 'rose' };
 	}
-	if (typeof status.lag === 'number' && status.lag > 20) {
+	const lag = getIndexerLag(status);
+	if (lag !== null && lag > 20) {
 		return { label: 'Lagging', tone: 'amber' };
 	}
 	return { label: 'Live', tone: 'emerald' };

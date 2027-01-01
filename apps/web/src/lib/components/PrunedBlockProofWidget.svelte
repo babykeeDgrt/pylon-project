@@ -17,6 +17,7 @@
 		extractProofTx,
 		formatIntegerString,
 		getIndexerHealthDisplay,
+		getIndexerLag,
 		getProofWindowBadge,
 		toBool,
 		truncateHex
@@ -46,17 +47,23 @@
 	let verifyResult = $state<VerifyReceiptResponse | null>(null);
 
 	let healthDisplay = $derived(getIndexerHealthDisplay(status, statusError));
+	let indexerLag = $derived(getIndexerLag(status));
 	let headroom = $derived(computePruningHeadroom(status));
 	let headerProof = $derived(proof ? extractHeaderProof(proof) : null);
 	let proofOpening = $derived(proof ? extractProofOpening(proof) : null);
 	let proofTx = $derived(proof ? extractProofTx(proof) : null);
 	let proofReceipts = $derived(proof ? extractProofReceipts(proof) : []);
 	let windowBadge = $derived(proof ? getProofWindowBadge(proof.pruned_on_node_estimate === true) : null);
+	let blockBodyAvailable = $derived(
+		proof?.body_available !== undefined ? proof.body_available : headerProof?.body_available
+	);
 	let blockSummaryTxCount = $derived.by(() => {
 		if (!proof) return null;
+		if (typeof proof.tx_count === 'number') return proof.tx_count;
 		if (headerProof?.tx_count !== undefined && headerProof.tx_count !== null) {
 			return headerProof.tx_count;
 		}
+		if (Array.isArray(proof.transactions)) return proof.transactions.length;
 		if (Array.isArray(proof.txs)) return proof.txs.length;
 		if (proof.block && typeof proof.block.tx_count === 'number') {
 			return proof.block.tx_count;
@@ -150,7 +157,7 @@
 		try {
 			const res = await verifyPublicIndexerReceipt({
 				receipt_hex: hex,
-				receipt_kind: receiptKind
+				kind: receiptKind
 			});
 			verifyResult = res;
 			onAnnounce?.(
@@ -238,9 +245,7 @@
 						data-testid="indexer-stat-lag"
 						class="mt-0.5 font-mono text-sm font-semibold text-[var(--text)] tabular-nums"
 					>
-						{status && typeof status.lag === 'number'
-							? `${formatIntegerString(status.lag)} blk`
-							: '—'}
+						{indexerLag !== null ? `${formatIntegerString(indexerLag)} blk` : '—'}
 					</dd>
 				</div>
 
@@ -480,9 +485,9 @@
 					<span class="tag font-mono tabular-nums">
 						{formatIntegerString(blockSummaryTxCount)} tx{blockSummaryTxCount === 1 ? '' : 's'}
 					</span>
-					{#if headerProof?.body_available !== undefined}
+					{#if blockBodyAvailable !== undefined}
 						<span class="tag">
-							{toBool(headerProof.body_available) ? 'Body archived' : 'Header only'}
+							{toBool(blockBodyAvailable) ? 'Body archived' : 'Header only'}
 						</span>
 					{/if}
 				</div>
