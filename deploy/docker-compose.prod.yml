@@ -97,7 +97,7 @@ services:
       HOST: "0.0.0.0"
       PORT: "8090"
       INDEXER_DB_PATH: /data/indexer.db
-      SHARED_POOL_URLS: ${SHARED_POOL_URLS:-}
+      INDEXER_RPC_URLS: ${INDEXER_RPC_URLS:-${SHARED_POOL_URLS:-http://parano1d-shared-pool-1:9602,http://parano1d-shared-pool-2:9602}}
     volumes:
       - indexer_data:/data
     healthcheck:
