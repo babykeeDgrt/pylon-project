@@ -86,7 +86,7 @@ services:
   indexer:
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.indexer
+      dockerfile: apps/indexer/Dockerfile.indexer
     restart: unless-stopped
     stop_grace_period: 30s
     # Internal-only companion service — reachable exclusively from control-plane on noid-cloud-net.
