@@ -59,6 +59,7 @@ export interface AppConfig {
   sharedPoolSize: number;
   sharedPoolUrls: readonly string[];
   sharedPoolPollIntervalMs: number;
+  indexerUrl: string | undefined;
 }
 
 const INTEGER_RE = /^\d+$/;
@@ -398,5 +399,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       1_000,
       120_000,
     ),
+    indexerUrl: parseOptionalUrl(env.INDEXER_URL),
   };
 }

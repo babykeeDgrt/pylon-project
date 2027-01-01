@@ -915,6 +915,235 @@ export async function revokeSharedApiKey(
 	return (await response.json()) as RevokeSharedApiKeyResponse;
 }
 
+export interface PublicIndexerCounts {
+	blocks: number;
+	blocks_with_body?: number;
+	txs: number;
+	openings: number;
+	receipts: number;
+	reorgs: number;
+	gaps: number;
+	mempool_pending?: number;
+}
+
+export interface PublicIndexerStatusResponse {
+	ok?: boolean;
+	unhealthy_reason?: string | null;
+	tip_height: number | string;
+	tip_hash: string | null;
+	finalized_height: number | string;
+	backfill_height?: number | string;
+	node_highest_tip: number | string | null;
+	lag_blocks?: number | null;
+	lag?: number | null;
+	pruning_cliff_headroom: number | null;
+	retention_window_blocks?: number;
+	finality_depth_blocks?: number;
+	halted_reason: string | null;
+	last_mempool_poll: string | null;
+	last_block_poll: string | null;
+	updated_at?: string;
+	counts: PublicIndexerCounts;
+	[key: string]: unknown;
+}
+
+export interface IndexerHeaderProof {
+	height: number | string;
+	hash: string;
+	parent_hash: string;
+	state_root: string | null;
+	history_terminal: string | null;
+	canonical: boolean | number;
+	finalized: boolean | number;
+	timestamp_unix?: number | string | null;
+	tx_count?: number;
+	body_available?: boolean | number;
+}
+
+export interface IndexerProofOpening {
+	txid: string;
+	opening_hash: string;
+	contract_opening_hex: string;
+	captured_from?: string;
+	first_seen_at?: string;
+}
+
+export interface IndexerProofTx {
+	txid: string;
+	block_hash?: string;
+	block_height?: number | string;
+	tx_index?: number;
+	contract_kind?: 'call' | 'close' | null;
+	fee_micronoid?: string | null;
+	canonical?: boolean | number;
+	finalized?: boolean | number;
+	raw_json?: string;
+}
+
+export interface IndexerProofReceipt {
+	receipt_hash: string;
+	txid?: string | null;
+	block_hash?: string | null;
+	receipt_kind?: 'payment' | 'object';
+	valid?: boolean | number;
+	verified_at?: string;
+}
+
+export interface PublicIndexerProofResponse {
+	query?: string;
+	kind?: 'block' | 'tx' | 'opening' | string;
+	pruned_on_node_estimate: boolean;
+	body_available?: boolean | number;
+	tx_count?: number;
+	header: IndexerHeaderProof | null;
+	block?: Record<string, unknown> | null;
+	tx?: IndexerProofTx | null;
+	transactions?: IndexerProofTx[];
+	txs?: IndexerProofTx[];
+	opening?: IndexerProofOpening | null;
+	receipts?: IndexerProofReceipt[];
+	raw_json?: string | null;
+	[key: string]: unknown;
+}
+
+export interface VerifyReceiptRequest {
+	receipt_hex: string;
+	kind?: 'payment' | 'object';
+}
+
+export interface VerifyReceiptResponse {
+	valid: boolean;
+	receipt_hash?: string;
+	receipt_kind?: 'payment' | 'object';
+	header?: IndexerHeaderProof | null;
+	verification?: unknown;
+	verification_json?: string;
+	error?: string;
+	[key: string]: unknown;
+}
+
+export async function fetchPublicIndexerStatus(
+	options: ApiRequestOptions = {}
+): Promise<PublicIndexerStatusResponse> {
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl('/api/public/indexer/status', options.apiBaseUrl ?? DEFAULT_API_BASE);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'GET',
+			headers: { Accept: 'application/json' },
+			cache: 'no-store',
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Indexer offline / syncing.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		throw new ApiError(
+			response.status,
+			serverMessage ??
+				(response.status === 503
+					? 'Indexer offline / syncing.'
+					: `Indexer status unavailable (HTTP ${response.status}).`),
+			serverMessage
+		);
+	}
+
+	return (await response.json()) as PublicIndexerStatusResponse;
+}
+
+export async function fetchPublicIndexerProof(
+	query: string,
+	options: ApiRequestOptions = {}
+): Promise<PublicIndexerProofResponse> {
+	const trimmed = query.trim();
+	if (!trimmed) {
+		throw new ApiError(400, 'Enter a block height, block hash, txid, or opening hash.');
+	}
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl(
+		`/api/public/indexer/proof/${encodeURIComponent(trimmed)}`,
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'GET',
+			headers: { Accept: 'application/json' },
+			cache: 'no-store',
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Unable to reach the indexer proof endpoint.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		const fallback =
+			response.status === 404
+				? 'No archived proof found for that height, hash, txid, or opening hash.'
+				: response.status === 429
+					? 'Public proof rate limit reached. Wait a moment and try again.'
+					: response.status === 503
+						? 'Indexer offline / syncing.'
+						: `Proof lookup failed (HTTP ${response.status}).`;
+		throw new ApiError(response.status, serverMessage ?? fallback, serverMessage);
+	}
+
+	return (await response.json()) as PublicIndexerProofResponse;
+}
+
+export async function verifyPublicIndexerReceipt(
+	payload: VerifyReceiptRequest,
+	options: ApiRequestOptions = {}
+): Promise<VerifyReceiptResponse> {
+	const receiptHex = payload.receipt_hex.trim();
+	if (!receiptHex) {
+		throw new ApiError(400, 'Paste a receipt hex payload to verify.');
+	}
+	const doFetch = resolveFetch(options.fetchImpl);
+	const url = buildApiUrl(
+		'/api/public/indexer/receipts/verify',
+		options.apiBaseUrl ?? DEFAULT_API_BASE
+	);
+	const body: VerifyReceiptRequest = {
+		receipt_hex: receiptHex,
+		...(payload.kind ? { kind: payload.kind } : {})
+	};
+	let response: Response;
+	try {
+		response = await doFetch(url, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				Accept: 'application/json'
+			},
+			body: JSON.stringify(body),
+			signal: options.signal
+		});
+	} catch (err) {
+		if (err instanceof DOMException && err.name === 'AbortError') throw err;
+		throw new ApiError(0, 'Unable to reach the receipt verification endpoint.');
+	}
+
+	if (!response.ok) {
+		const serverMessage = await readServerErrorMessage(response);
+		const fallback =
+			response.status === 429
+				? 'Receipt verification rate limit reached. Wait a moment and try again.'
+				: response.status === 503
+					? 'Indexer offline / syncing.'
+					: `Receipt verification failed (HTTP ${response.status}).`;
+		throw new ApiError(response.status, serverMessage ?? fallback, serverMessage);
+	}
+
+	return (await response.json()) as VerifyReceiptResponse;
+}
+
 export function triggerBlobDownload(blob: Blob, filename: string): void {
 	const objectUrl = URL.createObjectURL(blob);
 	const link = document.createElement('a');
