@@ -5,6 +5,7 @@ import {
 	buildApiUrl,
 	buildCurlSnippet,
 	buildSharedRpcCurlSnippet,
+	buildStreamFetchSnippet,
 	buildTypeScriptSnippet,
 	computeGraceDeletionDate,
 	extractBackupFilename,
@@ -392,5 +393,16 @@ describe('getSharedPoolStatusDisplay & buildSharedRpcCurlSnippet', () => {
 		expect(cmd).toContain("'Authorization: Bearer pyl_sk_abc'\\''def'");
 		expect(cmd).toContain("-H 'Content-Type: application/json'");
 		expect(cmd).toContain('{"jsonrpc":"2.0","id":1,"method":"paranoid_getContractProtocol","params":[]}');
+	});
+
+	it('builds a fetch() SSE streaming snippet for /v1/stream with Authorization and EventSource note', () => {
+		const snippet = buildStreamFetchSnippet('https://noid.example.com/v1/stream', 'pyl_sk_abc"def');
+		expect(snippet).toContain('EventSource cannot send Authorization headers');
+		expect(snippet).toContain('await fetch("https://noid.example.com/v1/stream"');
+		expect(snippet).toContain('Authorization: "Bearer pyl_sk_abc\\"def"');
+		expect(snippet).toContain("Accept: 'text/event-stream'");
+		expect(snippet).toContain('Last-Event-ID');
+		expect(snippet).toContain('res.body.getReader()');
+		expect(snippet).toContain('AbortController');
 	});
 });

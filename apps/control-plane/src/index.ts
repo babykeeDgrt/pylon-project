@@ -28,6 +28,13 @@ import {
 } from './provisioner/index.js';
 import { checkHardware, createCipher, type HardwareCheckResult } from './security/index.js';
 import { createSharedPoolManager, type SharedPoolManager } from './shared-pool/index.js';
+import {
+  createSqliteWebhookStore,
+  createSupabaseWebhookStore,
+  createWebhookWorker,
+  type WebhookStore,
+  type WebhookWorker,
+} from './webhooks/index.js';
 
 export const HTTP_SERVER_TIMEOUT_MS = 0;
 export const HTTP_SERVER_REQUEST_TIMEOUT_MS = 300_000;
@@ -38,8 +45,10 @@ export interface StartedServer {
   config: AppConfig;
   repo: NodesStore;
   sharedKeysRepo: SharedApiKeysStore;
+  webhookStore: WebhookStore;
   sharedPool: SharedPoolManager;
   lifecycleWorker: LifecycleWorker;
+  webhookWorker: WebhookWorker | null;
   hardwareCheck: HardwareCheckResult;
   close: () => Promise<void>;
 }
@@ -70,6 +79,7 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
 
   let repo: NodesStore;
   let sharedKeysRepo: SharedApiKeysStore;
+  let webhookStore: WebhookStore;
   let localAuth: LocalAuthStore | undefined;
   let userAuth: ReturnType<typeof createUserAuthMiddleware>;
 
@@ -86,6 +96,11 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       supabaseUrl: config.supabaseUrl,
       serviceRoleKey: config.supabaseServiceRoleKey,
     });
+    webhookStore = createSupabaseWebhookStore({
+      supabaseUrl: config.supabaseUrl,
+      serviceRoleKey: config.supabaseServiceRoleKey,
+      cipher,
+    });
     userAuth = createUserAuthMiddleware(
       createSupabaseTokenVerifier({
         supabaseUrl: config.supabaseUrl,
@@ -96,11 +111,13 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
     const sqlite = createSqliteNodesRepository(config.databasePath, cipher);
     repo = sqlite.repo;
     sharedKeysRepo = createSqliteSharedApiKeysRepository(sqlite.db);
+    webhookStore = createSqliteWebhookStore(sqlite.db, cipher);
     localAuth = new LocalAuthStore(sqlite.db);
     userAuth = createUserAuthMiddleware(createLocalTokenVerifier(localAuth));
   }
 
   let lifecycleWorker: LifecycleWorker | null = null;
+  let webhookWorker: WebhookWorker | null = null;
   let sharedPool: SharedPoolManager | null = null;
 
   try {
@@ -139,6 +156,20 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
     });
     lifecycleWorker.start();
 
+    if (config.indexerUrl) {
+      webhookWorker = createWebhookWorker({
+        indexerUrl: config.indexerUrl,
+        store: webhookStore,
+        allowInsecureLocalhost: config.authMode === 'local-test',
+        logger: {
+          info: (msg, meta) => console.info(`[pylon] ${msg}`, meta ?? ''),
+          warn: (msg, meta) => console.warn(`[pylon] ${msg}`, meta ?? ''),
+          error: (msg, meta) => console.error(`[pylon] ${msg}`, meta ?? ''),
+        },
+      });
+      webhookWorker.start();
+    }
+
     const staticDir = config.staticDir ? resolve(config.staticDir) : undefined;
     if (staticDir && !existsSync(staticDir)) {
       console.warn(`[pylon] STATIC_DIR does not exist, static serving disabled: ${staticDir}`);
@@ -152,6 +183,8 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       localAuth,
       sharedKeysRepo,
       sharedPool,
+      webhookStore,
+      allowInsecureWebhookLocalhost: config.authMode === 'local-test',
       hardwareCheck,
       staticDir,
       trustProxy: config.trustProxy,
@@ -195,6 +228,7 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
       }
       closed = true;
       lifecycleWorker?.stop();
+      webhookWorker?.stop();
       sharedPool?.stop();
       await new Promise<void>((resolveClose, rejectClose) => {
         server.close((err) => {
@@ -205,14 +239,27 @@ export async function startServer(options: { env?: NodeJS.ProcessEnv } = {}): Pr
           }
         });
       });
+      webhookStore.close();
       sharedKeysRepo.close();
       repo.close();
     };
 
-    return { config, repo, sharedKeysRepo, sharedPool, lifecycleWorker, hardwareCheck, close };
+    return {
+      config,
+      repo,
+      sharedKeysRepo,
+      webhookStore,
+      sharedPool,
+      lifecycleWorker,
+      webhookWorker,
+      hardwareCheck,
+      close,
+    };
   } catch (err) {
     lifecycleWorker?.stop();
+    webhookWorker?.stop();
     sharedPool?.stop();
+    webhookStore.close();
     sharedKeysRepo.close();
     repo.close();
     throw err;

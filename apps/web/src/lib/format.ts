@@ -446,6 +446,41 @@ export function buildTypeScriptSnippet(rpcUrl: string, token: string): string {
 }
 
 /**
+ * Builds a copyable TypeScript `fetch()` streaming snippet for `GET /v1/stream` (SSE).
+ * Standard browser `EventSource` cannot send `Authorization` headers and will receive HTTP 401.
+ */
+export function buildStreamFetchSnippet(streamUrl: string, apiKey: string): string {
+	return [
+		`// EventSource cannot send Authorization headers (it hits 401); use fetch() streaming instead.`,
+		`const controller = new AbortController();`,
+		`const res = await fetch(${JSON.stringify(streamUrl)}, {`,
+		`  method: 'GET',`,
+		`  headers: {`,
+		`    Authorization: ${JSON.stringify(`Bearer ${apiKey}`)},`,
+		`    Accept: 'text/event-stream',`,
+		`    // 'Last-Event-ID': lastEventId,`,
+		`  },`,
+		`  signal: controller.signal,`,
+		`});`,
+		`if (!res.ok || !res.body) throw new Error(\`Stream failed: \${res.status}\`);`,
+		`const reader = res.body.getReader();`,
+		`const decoder = new TextDecoder();`,
+		`let buffer = '';`,
+		`while (true) {`,
+		`  const { value, done } = await reader.read();`,
+		`  if (done) break;`,
+		`  buffer += decoder.decode(value, { stream: true });`,
+		`  const frames = buffer.split('\\n\\n');`,
+		`  buffer = frames.pop() ?? '';`,
+		`  for (const frame of frames) {`,
+		`    if (!frame || frame.startsWith(':')) continue;`,
+		`    console.log(frame);`,
+		`  }`,
+		`}`
+	].join('\n');
+}
+
+/**
  * Derives the Sync State card label from the latest `/status` payload and deleted flag.
  */
 export function getSyncStateLabel(

@@ -2,18 +2,27 @@ import { createHash } from 'node:crypto';
 import { MAX_RPC_BODY_BYTES } from '@noid-cloud/shared';
 import { Hono, type Context } from 'hono';
 import type { IndexerConfig } from './config.js';
-import { extractObjectFieldsRaw, normalizeHexHash, parseRawSafeInt, parseRawString } from './raw-json.js';
+import {
+  extractObjectFieldsRaw,
+  normalizeHexHash,
+  parseRawSafeInt,
+  parseRawString,
+  quoteUnsafeJsonIntegers,
+} from './raw-json.js';
 import { RpcError, type Parano1dRpcClient } from './rpc-client.js';
-import type { BlockRow, IndexerStore, TxRow } from './store.js';
+import type { BlockRow, IndexerEventRow, IndexerStore, TxRow } from './store.js';
 
 const UINT_PARAM_RE = /^(?:0|[1-9][0-9]*)$/;
 const HEX_EVEN_RE = /^(?:[0-9a-fA-F]{2})+$/;
+const DEFAULT_STREAM_KEEPALIVE_MS = 15_000;
+const STREAM_REPLAY_BATCH_SIZE = 500;
 
 export interface IndexerAppOptions {
   store: IndexerStore;
   rpc: Parano1dRpcClient;
   config: IndexerConfig;
   now?: () => Date;
+  streamKeepaliveMs?: number;
 }
 
 function escapeJsonString(value: string): string {
@@ -54,9 +63,14 @@ function computePrunedEstimate(
 }
 
 function jsonRaw(c: Context, body: string, status: number = 200): Response {
-  return new Response(body, {
+  const preserveRawInts = c.req.query('raw_ints') === '1';
+  const payload = preserveRawInts ? body : quoteUnsafeJsonIntegers(body);
+  return new Response(payload, {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Indexer-Lossless-Ints': preserveRawInts ? 'raw' : 'quoted',
+    },
   });
 }
 
@@ -67,12 +81,83 @@ function safeRawJsonValue(raw: string | null | undefined): string {
   return trimmed;
 }
 
-function parseLimit(raw: string | undefined, defaultLimit: number = 25): number {
+function parseLimit(
+  raw: string | undefined,
+  defaultLimit: number = 25,
+  maxLimit: number = 100,
+): number {
   if (!raw) return defaultLimit;
   if (!UINT_PARAM_RE.test(raw.trim())) return defaultLimit;
   const n = Number(raw.trim());
   if (!Number.isSafeInteger(n) || n < 1) return 1;
-  return Math.min(n, 100);
+  return Math.min(n, maxLimit);
+}
+
+function parseSinceSeq(raw: string | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!UINT_PARAM_RE.test(trimmed)) return 0;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 0) return 0;
+  return n;
+}
+
+function parseTypesFilter(raw: string | undefined): string[] | null {
+  if (!raw) return null;
+  const types = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  return types.length > 0 ? types : null;
+}
+
+/**
+ * Collapses literal CR/LF outside JSON string literals so SSE `data:` frames
+ * are guaranteed to be single-line without altering values or u64 integers.
+ */
+function toSingleLineJson(raw: string): string {
+  if (!raw.includes('\n') && !raw.includes('\r')) return raw;
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === '\n' || ch === '\r') {
+      // Skip raw line breaks outside JSON strings.
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function formatEventJson(event: IndexerEventRow): string {
+  return (
+    `{` +
+    `"seq":${event.seq},` +
+    `"event_id":${escapeJsonString(event.event_id)},` +
+    `"type":${escapeJsonString(event.type)},` +
+    `"block_height":${formatNullableNumber(event.block_height)},` +
+    `"block_hash":${formatNullableString(event.block_hash)},` +
+    `"txid":${formatNullableString(event.txid)},` +
+    `"payload":${safeRawJsonValue(event.payload_json)},` +
+    `"created_at":${escapeJsonString(event.created_at)}` +
+    `}`
+  );
 }
 
 function formatTxJson(tx: TxRow): string {
@@ -147,6 +232,7 @@ function formatReceiptJson(r: {
 export function createIndexerApp(options: IndexerAppOptions): Hono {
   const { store, rpc, config } = options;
   const now = options.now ?? (() => new Date());
+  const streamKeepaliveMs = options.streamKeepaliveMs ?? DEFAULT_STREAM_KEEPALIVE_MS;
   const app = new Hono();
 
   function buildStatusObject() {
@@ -202,6 +288,144 @@ export function createIndexerApp(options: IndexerAppOptions): Hono {
 
   app.get('/status', (c) => {
     return c.json(buildStatusObject(), 200);
+  });
+
+  app.get('/events', (c) => {
+    const sinceSeq = parseSinceSeq(c.req.query('since_seq'));
+    const types = parseTypesFilter(c.req.query('types'));
+    const limit = parseLimit(c.req.query('limit'), 100, 500);
+    const { events, latestSeq } = store.listEvents({ sinceSeq, types, limit });
+    const body =
+      `{"events":[${events.map(formatEventJson).join(',')}],"latest_seq":${latestSeq}}`;
+    return jsonRaw(c, body);
+  });
+
+  app.get('/stream', (c) => {
+    const sinceSeqParam = c.req.query('since_seq');
+    const lastEventId = c.req.header('last-event-id');
+    const cursorStart =
+      sinceSeqParam !== undefined && sinceSeqParam.trim().length > 0
+        ? parseSinceSeq(sinceSeqParam)
+        : parseSinceSeq(lastEventId);
+    const types = parseTypesFilter(c.req.query('types'));
+    const typeFilterSet = types ? new Set(types) : null;
+    const preserveRawInts = c.req.query('raw_ints') === '1';
+    const encoder = new TextEncoder();
+    const signal = c.req.raw.signal;
+
+    let cleanup = () => {};
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        let replaying = true;
+        const liveBuffer: IndexerEventRow[] = [];
+        let lastSentSeq = cursorStart;
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+        const safeClose = () => {
+          if (closed) return;
+          closed = true;
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed/cancelled.
+          }
+        };
+
+        const enqueueText = (text: string) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(text));
+          } catch {
+            safeClose();
+          }
+        };
+
+        const sendEvent = (event: IndexerEventRow) => {
+          if (event.seq <= lastSentSeq) return;
+          lastSentSeq = event.seq;
+          if (typeFilterSet && !typeFilterSet.has(event.type)) return;
+          const rawJson = toSingleLineJson(formatEventJson(event));
+          const data = preserveRawInts ? rawJson : quoteUnsafeJsonIntegers(rawJson);
+          enqueueText(`id: ${event.seq}\nevent: ${event.type}\ndata: ${data}\n\n`);
+        };
+
+        const onLiveEvent = (event: IndexerEventRow) => {
+          if (replaying) {
+            liveBuffer.push(event);
+            return;
+          }
+          sendEvent(event);
+        };
+
+        const onAbort = () => {
+          safeClose();
+        };
+
+        cleanup = () => {
+          if (keepaliveTimer) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
+          liveBuffer.length = 0;
+          store.events.off('event', onLiveEvent);
+          signal.removeEventListener('abort', onAbort);
+        };
+
+        if (signal.aborted) {
+          safeClose();
+          return;
+        }
+
+        signal.addEventListener('abort', onAbort, { once: true });
+        store.events.on('event', onLiveEvent);
+
+        // Replay all missed events from SQLite in bounded batches before live tailing.
+        let replayCursor = cursorStart;
+        while (!closed) {
+          const { events } = store.listEvents({
+            sinceSeq: replayCursor,
+            types,
+            limit: STREAM_REPLAY_BATCH_SIZE,
+          });
+          if (events.length === 0) break;
+          for (const event of events) {
+            sendEvent(event);
+          }
+          replayCursor = events[events.length - 1]!.seq;
+          if (events.length < STREAM_REPLAY_BATCH_SIZE) break;
+        }
+
+        if (closed) return;
+
+        replaying = false;
+        for (const event of liveBuffer) {
+          if (closed) return;
+          sendEvent(event);
+        }
+        liveBuffer.length = 0;
+
+        keepaliveTimer = setInterval(() => {
+          enqueueText(': keepalive\n\n');
+        }, streamKeepaliveMs);
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'X-Indexer-Lossless-Ints': preserveRawInts ? 'raw' : 'quoted',
+      },
+    });
   });
 
   app.get('/blocks', (c) => {

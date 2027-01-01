@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	fetchPublicIndexerProof,
 	fetchPublicIndexerStatus,
+	parseLosslessJson,
 	verifyPublicIndexerReceipt,
 	type PublicIndexerProofResponse,
 	type PublicIndexerStatusResponse
@@ -118,6 +119,50 @@ describe('public indexer API helpers', () => {
 			status: 404,
 			message: 'No archived proof found for that height, hash, txid, or opening hash.'
 		});
+	});
+
+	it('fetchPublicIndexerProof preserves unquoted u64 integers without JS rounding', async () => {
+		const rawBody =
+			'{"kind":"block","query":"447555","pruned_on_node_estimate":true,"body_available":true,' +
+			'"tx_count":1,"header":{"height":447555,"hash":"' +
+			'a'.repeat(64) +
+			'","parent_hash":"' +
+			'b'.repeat(64) +
+			'","state_root":null,"history_terminal":null,"canonical":true,"finalized":true},' +
+			'"transactions":[{"txid":"' +
+			'c'.repeat(64) +
+			'","raw_json":{"outputs":[{"creation_id":9223372036855223363,"amount_micronoid":500000}],' +
+			'"note":"literal 9223372036855223363 stays string","max_u64":18446744073709551615}}],' +
+			'"opening":null,"receipts":[]}';
+
+		vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+			new Response(rawBody, {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+
+		const proof = await fetchPublicIndexerProof('447555');
+		const rawTx = (
+			proof.transactions?.[0] as unknown as {
+				raw_json: {
+					outputs: Array<{ creation_id: unknown; amount_micronoid: unknown }>;
+					note: string;
+					max_u64: unknown;
+				};
+			}
+		).raw_json;
+		expect(rawTx.outputs[0]?.creation_id).toBe('9223372036855223363');
+		expect(rawTx.outputs[0]?.amount_micronoid).toBe(500000);
+		expect(rawTx.max_u64).toBe('18446744073709551615');
+		expect(rawTx.note).toBe('literal 9223372036855223363 stays string');
+		expect(proof.header?.height).toBe(447555);
+
+		// Sanity check direct helper on negative/safe boundary values
+		const edge = parseLosslessJson<{ negSafe: number; posSafe: number; over: string }>('{"negSafe":-9007199254740991,"posSafe":9007199254740991,"over":9007199254740992}');
+		expect(edge.negSafe).toBe(-9007199254740991);
+		expect(edge.posSafe).toBe(9007199254740991);
+		expect(edge.over).toBe('9007199254740992');
 	});
 
 	it('verifyPublicIndexerReceipt posts receipt_hex and receipt_kind', async () => {

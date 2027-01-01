@@ -37,6 +37,28 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@24.19.5)(jiti@2.7.0)(lightningcss@1.33.0)
 
+  apps/indexer:
+    dependencies:
+      '@hono/node-server':
+        specifier: ^1.14.1
+        version: 1.19.20(hono@4.13.28)
+      '@noid-cloud/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      hono:
+        specifier: ^4.7.10
+        version: 4.13.28
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.5
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/node@24.19.5)(jiti@2.7.0)(lightningcss@1.33.0)
+
   apps/web:
     dependencies:
       '@noid-cloud/shared':

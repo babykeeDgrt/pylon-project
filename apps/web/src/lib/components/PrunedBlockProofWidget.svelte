@@ -292,19 +292,37 @@
 					<span class="tag font-mono tabular-nums">
 						txs: <strong class="text-[var(--text)]">{formatIntegerString(status.counts.txs)}</strong>
 					</span>
-					<span class="tag font-mono tabular-nums">
+					<span
+						class="tag font-mono tabular-nums"
+						title="Mempool-only 699-byte contract openings captured before pruning. Zero until a contract transaction is broadcast."
+					>
 						openings: <strong class="text-[var(--text)]">{formatIntegerString(status.counts.openings)}</strong>
 					</span>
-					<span class="tag font-mono tabular-nums">
+					<span
+						class="tag font-mono tabular-nums"
+						title="Portable payment/object receipts verified through this indexer."
+					>
 						receipts: <strong class="text-[var(--text)]">{formatIntegerString(status.counts.receipts)}</strong>
 					</span>
 					<span class="tag font-mono tabular-nums">
 						reorgs: <strong class="text-[var(--text)]">{formatIntegerString(status.counts.reorgs)}</strong>
 					</span>
-					<span class="tag font-mono tabular-nums">
-						gaps: <strong class="text-[var(--text)]">{formatIntegerString(status.counts.gaps)}</strong>
+					<span
+						class="tag font-mono tabular-nums"
+						title="Includes the one-time cold-start jump to the active pruning window on boot, plus any downtime longer than {PRUNING_WINDOW_BLOCKS} blocks."
+					>
+						sync gaps: <strong class="text-[var(--text)]">{formatIntegerString(status.counts.gaps)}</strong>
 					</span>
 				</div>
+				{#if Number(status.counts.gaps) >= 1}
+					<p class="text-[11px] text-[var(--text-subtle)]">
+						{#if Number(status.counts.gaps) === 1}
+							1 sync gap is expected on first boot (cold-start jump to the active {PRUNING_WINDOW_BLOCKS}-block pruning window, not missed live blocks).
+						{:else}
+							Includes the initial cold-start jump to the active {PRUNING_WINDOW_BLOCKS}-block pruning window plus any later downtime longer than {PRUNING_WINDOW_BLOCKS} blocks.
+						{/if}
+					</p>
+				{/if}
 			{/if}
 
 			{#if status?.halted_reason}

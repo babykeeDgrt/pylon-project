@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -134,6 +135,24 @@ CREATE TABLE IF NOT EXISTS indexer_reorg_events (
   depth                  INTEGER NOT NULL,
   detected_at            TEXT NOT NULL
 );
+
+-- 7. Durable transactional outbox for SSE / webhook consumers
+CREATE TABLE IF NOT EXISTS indexer_events (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id     TEXT NOT NULL UNIQUE,
+  type         TEXT NOT NULL,
+  block_height INTEGER,
+  block_hash   TEXT,
+  txid         TEXT,
+  payload_json TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS indexer_events_type_seq_idx
+  ON indexer_events (type, seq);
+
+CREATE INDEX IF NOT EXISTS indexer_events_seq_idx
+  ON indexer_events (seq);
 `;
 
 function isInMemoryPath(databasePath: string): boolean {
@@ -245,6 +264,29 @@ export interface TxInput {
   rawJson: string;
 }
 
+export interface IndexerEventRow {
+  seq: number;
+  event_id: string;
+  type: IndexerEventType;
+  block_height: number | null;
+  block_hash: string | null;
+  txid: string | null;
+  payload_json: string;
+  created_at: string;
+}
+
+export type IndexerEventType =
+  | 'mempool.tx'
+  | 'mempool.opening'
+  | 'mempool.evicted'
+  | 'block.canonical'
+  | 'tx.mined'
+  | 'contract.call'
+  | 'contract.close'
+  | 'block.finalized'
+  | 'reorg.detected'
+  | 'indexer.gap';
+
 export interface IndexerCounts {
   blocks: number;
   blocks_with_body: number;
@@ -262,8 +304,12 @@ export interface IndexerCounts {
  */
 export class IndexerStore {
   readonly db: DatabaseSync;
+  readonly events = new EventEmitter();
+  private inTransaction = false;
+  private pendingEvents: IndexerEventRow[] = [];
 
   constructor(databasePath: string) {
+    this.events.setMaxListeners(0);
     if (!isInMemoryPath(databasePath)) {
       mkdirSync(dirname(databasePath), { recursive: true });
     }
@@ -290,11 +336,21 @@ export class IndexerStore {
 
   runInTransaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
+    this.inTransaction = true;
+    this.pendingEvents = [];
     try {
       const result = fn();
       this.db.exec('COMMIT');
+      const committed = this.pendingEvents;
+      this.pendingEvents = [];
+      this.inTransaction = false;
+      for (const evt of committed) {
+        this.events.emit('event', evt);
+      }
       return result;
     } catch (err) {
+      this.pendingEvents = [];
+      this.inTransaction = false;
       try {
         this.db.exec('ROLLBACK');
       } catch {
@@ -302,6 +358,111 @@ export class IndexerStore {
       }
       throw err;
     }
+  }
+
+  private emitEventTx(event: {
+    eventId: string;
+    type: IndexerEventType;
+    blockHeight: number | null;
+    blockHash: string | null;
+    txid: string | null;
+    payloadJson: string;
+    createdAt: string;
+  }): void {
+    const info = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO indexer_events (
+          event_id, type, block_height, block_hash, txid, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        event.eventId,
+        event.type,
+        event.blockHeight,
+        event.blockHash,
+        event.txid,
+        event.payloadJson,
+        event.createdAt,
+      );
+    if (Number(info.changes) > 0) {
+      const row: IndexerEventRow = {
+        seq: Number(info.lastInsertRowid),
+        event_id: event.eventId,
+        type: event.type,
+        block_height: event.blockHeight,
+        block_hash: event.blockHash,
+        txid: event.txid,
+        payload_json: event.payloadJson,
+        created_at: event.createdAt,
+      };
+      if (this.inTransaction) {
+        this.pendingEvents.push(row);
+      } else {
+        this.events.emit('event', row);
+      }
+    }
+  }
+
+  listEvents(params: {
+    sinceSeq?: number;
+    types?: readonly string[] | null;
+    limit?: number;
+  }): { events: IndexerEventRow[]; latestSeq: number } {
+    const sinceSeq = params.sinceSeq ?? 0;
+    const limit = Math.max(1, Math.min(params.limit ?? 100, 500));
+    const conditions: string[] = ['seq > ?'];
+    const args: Array<string | number> = [sinceSeq];
+
+    if (params.types && params.types.length > 0) {
+      const placeholders = params.types.map(() => '?').join(', ');
+      conditions.push(`type IN (${placeholders})`);
+      args.push(...params.types);
+    }
+
+    args.push(limit);
+    const events = this.db
+      .prepare(
+        `SELECT seq, event_id, type, block_height, block_hash, txid, payload_json, created_at
+         FROM indexer_events
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(...args) as unknown as IndexerEventRow[];
+
+    const latestRow = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM indexer_events')
+      .get() as unknown as { latest_seq: number };
+
+    return { events, latestSeq: latestRow.latest_seq };
+  }
+
+  getLatestEventSeq(): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM indexer_events')
+      .get() as unknown as { latest_seq: number };
+    return row.latest_seq;
+  }
+
+  pruneOldEvents(maxRows: number = 500_000): number {
+    if (maxRows <= 0) {
+      const info = this.db.prepare('DELETE FROM indexer_events').run();
+      return Number(info.changes);
+    }
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS c FROM indexer_events')
+      .get() as unknown as { c: number };
+    const excess = countRow.c - maxRows;
+    if (excess <= 0) return 0;
+    const info = this.db
+      .prepare(
+        `DELETE FROM indexer_events
+         WHERE seq IN (
+           SELECT seq FROM indexer_events ORDER BY seq ASC LIMIT ?
+         )`,
+      )
+      .run(excess);
+    return Number(info.changes);
   }
 
   getSyncState(): SyncStateRow {
@@ -403,8 +564,15 @@ export class IndexerStore {
   ): void {
     const now = new Date().toISOString();
     const finalizedThreshold = Math.max(-1, targetTip - finalityDepth);
+    const blockHash = block.hash.toLowerCase();
+    const parentHash = block.parentHash.toLowerCase();
+    const blockFinalized = block.finalized || block.height <= finalizedThreshold;
 
     this.runInTransaction(() => {
+      const existingBlock = this.db
+        .prepare('SELECT finalized FROM indexer_blocks WHERE hash = ?')
+        .get(blockHash) as unknown as { finalized: 0 | 1 } | undefined;
+
       this.db
         .prepare(
           `INSERT INTO indexer_blocks (
@@ -428,20 +596,64 @@ export class IndexerStore {
             indexed_at = excluded.indexed_at`,
         )
         .run(
-          block.hash.toLowerCase(),
+          blockHash,
           block.height,
-          block.parentHash.toLowerCase(),
+          parentHash,
           block.timestampUnix,
           block.stateRoot,
           block.historyTerminal,
           block.txCount,
           block.bodyAvailable ? 1 : 0,
-          block.finalized || block.height <= finalizedThreshold ? 1 : 0,
+          blockFinalized ? 1 : 0,
           block.rawHeaderJson,
           block.rawBlockJson,
           block.rawDetailsJson,
           now,
         );
+
+      this.emitEventTx({
+        eventId: `block.canonical:${blockHash}`,
+        type: 'block.canonical',
+        blockHeight: block.height,
+        blockHash,
+        txid: null,
+        payloadJson:
+          `{` +
+          `"height":${block.height},` +
+          `"hash":${JSON.stringify(blockHash)},` +
+          `"parent_hash":${JSON.stringify(parentHash)},` +
+          `"timestamp_unix":${block.timestampUnix === null ? 'null' : block.timestampUnix},` +
+          `"state_root":${block.stateRoot === null ? 'null' : JSON.stringify(block.stateRoot)},` +
+          `"history_terminal":${block.historyTerminal === null ? 'null' : JSON.stringify(block.historyTerminal)},` +
+          `"tx_count":${block.txCount},` +
+          `"body_available":${block.bodyAvailable},` +
+          `"finalized":${blockFinalized},` +
+          `"header":${block.rawHeaderJson.trim() || 'null'}` +
+          `}`,
+        createdAt: now,
+      });
+
+      if (blockFinalized && (!existingBlock || existingBlock.finalized === 0)) {
+        this.emitEventTx({
+          eventId: `block.finalized:${blockHash}`,
+          type: 'block.finalized',
+          blockHeight: block.height,
+          blockHash,
+          txid: null,
+          payloadJson:
+            `{` +
+            `"height":${block.height},` +
+            `"hash":${JSON.stringify(blockHash)},` +
+            `"parent_hash":${JSON.stringify(parentHash)},` +
+            `"timestamp_unix":${block.timestampUnix === null ? 'null' : block.timestampUnix},` +
+            `"state_root":${block.stateRoot === null ? 'null' : JSON.stringify(block.stateRoot)},` +
+            `"history_terminal":${block.historyTerminal === null ? 'null' : JSON.stringify(block.historyTerminal)},` +
+            `"tx_count":${block.txCount},` +
+            `"finalized_threshold":${finalizedThreshold}` +
+            `}`,
+          createdAt: now,
+        });
+      }
 
       const insertTx = this.db.prepare(
         `INSERT INTO indexer_txs (
@@ -465,35 +677,57 @@ export class IndexerStore {
       );
 
       for (const tx of txs) {
+        const txFinalized = tx.finalized || block.height <= finalizedThreshold;
         insertTx.run(
           tx.txid,
-          block.hash.toLowerCase(),
+          blockHash,
           block.height,
           tx.txIndex,
           tx.contractKind,
           tx.feeMicronoid,
-          tx.finalized || block.height <= finalizedThreshold ? 1 : 0,
+          txFinalized ? 1 : 0,
           tx.rawJson,
           now,
         );
-        markMined.run(block.hash.toLowerCase(), now, tx.txid);
+        markMined.run(blockHash, now, tx.txid);
+
+        const txPayload =
+          `{` +
+          `"txid":${JSON.stringify(tx.txid)},` +
+          `"block_hash":${JSON.stringify(blockHash)},` +
+          `"block_height":${block.height},` +
+          `"tx_index":${tx.txIndex},` +
+          `"contract_kind":${tx.contractKind === null ? 'null' : JSON.stringify(tx.contractKind)},` +
+          `"fee_micronoid":${tx.feeMicronoid === null ? 'null' : JSON.stringify(tx.feeMicronoid)},` +
+          `"finalized":${txFinalized},` +
+          `"raw_json":${tx.rawJson.trim() || 'null'}` +
+          `}`;
+
+        this.emitEventTx({
+          eventId: `tx.mined:${blockHash}:${tx.txid}`,
+          type: 'tx.mined',
+          blockHeight: block.height,
+          blockHash,
+          txid: tx.txid,
+          payloadJson: txPayload,
+          createdAt: now,
+        });
+
+        if (tx.contractKind === 'call' || tx.contractKind === 'close') {
+          this.emitEventTx({
+            eventId: `contract.${tx.contractKind}:${blockHash}:${tx.txid}`,
+            type: tx.contractKind === 'call' ? 'contract.call' : 'contract.close',
+            blockHeight: block.height,
+            blockHash,
+            txid: tx.txid,
+            payloadJson: txPayload,
+            createdAt: now,
+          });
+        }
       }
 
       if (finalizedThreshold >= 0) {
-        this.db
-          .prepare(
-            `UPDATE indexer_blocks
-             SET finalized = 1
-             WHERE canonical = 1 AND height <= ? AND finalized = 0`,
-          )
-          .run(finalizedThreshold);
-        this.db
-          .prepare(
-            `UPDATE indexer_txs
-             SET finalized = 1
-             WHERE canonical = 1 AND block_height <= ? AND finalized = 0`,
-          )
-          .run(finalizedThreshold);
+        this.finalizeCanonicalRowsInTx(finalizedThreshold, now);
       }
 
       const currentState = this.getSyncState();
@@ -521,6 +755,88 @@ export class IndexerStore {
           now,
           now,
         );
+    });
+  }
+
+  private finalizeCanonicalRowsInTx(finalizedThreshold: number, now: string): number {
+    const newlyFinalized = this.db
+      .prepare(
+        `SELECT hash, height, parent_hash, timestamp_unix, state_root, history_terminal, tx_count
+         FROM indexer_blocks
+         WHERE canonical = 1 AND height <= ? AND finalized = 0
+         ORDER BY height ASC`,
+      )
+      .all(finalizedThreshold) as unknown as Array<{
+      hash: string;
+      height: number;
+      parent_hash: string;
+      timestamp_unix: number | null;
+      state_root: string | null;
+      history_terminal: string | null;
+      tx_count: number;
+    }>;
+
+    if (newlyFinalized.length > 0) {
+      this.db
+        .prepare(
+          `UPDATE indexer_blocks
+           SET finalized = 1
+           WHERE canonical = 1 AND height <= ? AND finalized = 0`,
+        )
+        .run(finalizedThreshold);
+    }
+
+    this.db
+      .prepare(
+        `UPDATE indexer_txs
+         SET finalized = 1
+         WHERE canonical = 1 AND block_height <= ? AND finalized = 0`,
+      )
+      .run(finalizedThreshold);
+
+    for (const row of newlyFinalized) {
+      this.emitEventTx({
+        eventId: `block.finalized:${row.hash}`,
+        type: 'block.finalized',
+        blockHeight: row.height,
+        blockHash: row.hash,
+        txid: null,
+        payloadJson:
+          `{` +
+          `"height":${row.height},` +
+          `"hash":${JSON.stringify(row.hash)},` +
+          `"parent_hash":${JSON.stringify(row.parent_hash)},` +
+          `"timestamp_unix":${row.timestamp_unix === null ? 'null' : row.timestamp_unix},` +
+          `"state_root":${row.state_root === null ? 'null' : JSON.stringify(row.state_root)},` +
+          `"history_terminal":${row.history_terminal === null ? 'null' : JSON.stringify(row.history_terminal)},` +
+          `"tx_count":${row.tx_count},` +
+          `"finalized_threshold":${finalizedThreshold}` +
+          `}`,
+        createdAt: now,
+      });
+    }
+
+    return newlyFinalized.length;
+  }
+
+  /**
+   * Advances canonical finality watermark atomically, emitting `block.finalized`
+   * events for every block transitioning from finalized=0 to finalized=1.
+   */
+  finalizeCanonicalUpTo(finalizedThreshold: number): number {
+    if (finalizedThreshold < 0) return 0;
+    const now = new Date().toISOString();
+    return this.runInTransaction(() => {
+      const count = this.finalizeCanonicalRowsInTx(finalizedThreshold, now);
+      const current = this.getSyncState();
+      if (finalizedThreshold > current.finalized_height) {
+        this.db
+          .prepare(
+            `UPDATE indexer_sync_state SET finalized_height = ?, updated_at = ? WHERE id = 1`,
+          )
+          .run(finalizedThreshold, now);
+      }
+      return count;
     });
   }
 
@@ -605,6 +921,27 @@ export class IndexerStore {
             depth,
             now,
           );
+
+        const newTipHash = params.newTipHash.toLowerCase();
+        this.emitEventTx({
+          eventId: `reorg.detected:${oldTipHash}:${newTipHash}:${params.commonAncestorHeight}`,
+          type: 'reorg.detected',
+          blockHeight: oldTipHeight,
+          blockHash: oldTipHash,
+          txid: null,
+          payloadJson: JSON.stringify({
+            ancestor_height: params.commonAncestorHeight,
+            ancestor_hash: params.commonAncestorHash
+              ? params.commonAncestorHash.toLowerCase()
+              : null,
+            old_tip_height: oldTipHeight,
+            old_tip_hash: oldTipHash,
+            new_tip_hash: newTipHash,
+            orphaned_hashes: orphanedHashes,
+            depth,
+          }),
+          createdAt: now,
+        });
       }
 
       // 5. Rewind sync_state to ancestor
@@ -628,12 +965,28 @@ export class IndexerStore {
 
   recordSyncGap(startHeight: number, endHeight: number, reason: string): void {
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO indexer_sync_gaps (start_height, end_height, reason, detected_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(startHeight, endHeight, reason, now);
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO indexer_sync_gaps (start_height, end_height, reason, detected_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(startHeight, endHeight, reason, now);
+
+      this.emitEventTx({
+        eventId: `indexer.gap:${startHeight}:${endHeight}:${reason}`,
+        type: 'indexer.gap',
+        blockHeight: startHeight,
+        blockHash: null,
+        txid: null,
+        payloadJson: JSON.stringify({
+          start_height: startHeight,
+          end_height: endHeight,
+          reason,
+        }),
+        createdAt: now,
+      });
+    });
   }
 
   insertHeaderOnlyBlock(block: BlockInput): void {
@@ -668,6 +1021,10 @@ export class IndexerStore {
   }): void {
     const now = new Date().toISOString();
     this.runInTransaction(() => {
+      const existingMempool = this.db
+        .prepare('SELECT txid FROM indexer_mempool_txs WHERE txid = ?')
+        .get(params.txid) as unknown as { txid: string } | undefined;
+
       this.db
         .prepare(
           `INSERT INTO indexer_mempool_txs (
@@ -687,10 +1044,28 @@ export class IndexerStore {
           now,
         );
 
+      if (!existingMempool) {
+        this.emitEventTx({
+          eventId: `mempool.tx:${params.txid}`,
+          type: 'mempool.tx',
+          blockHeight: null,
+          blockHash: null,
+          txid: params.txid,
+          payloadJson:
+            `{` +
+            `"txid":${JSON.stringify(params.txid)},` +
+            `"has_contract_opening":${params.contractOpeningHex !== null && params.contractOpeningHex.length > 0},` +
+            `"captured_from":${JSON.stringify(params.capturedFrom ?? 'mempool')},` +
+            `"raw_entry":${params.rawEntryJson.trim() || 'null'}` +
+            `}`,
+          createdAt: now,
+        });
+      }
+
       if (params.contractOpeningHex && params.contractOpeningHex.length > 0) {
         const openingHash =
           params.openingHash?.toLowerCase() ?? computeSha256Hex(params.contractOpeningHex);
-        this.db
+        const openingInfo = this.db
           .prepare(
             `INSERT OR IGNORE INTO indexer_contract_openings (
               txid, opening_hash, contract_opening_hex, captured_from, first_seen_at
@@ -703,6 +1078,25 @@ export class IndexerStore {
             params.capturedFrom ?? 'mempool',
             now,
           );
+
+        if (Number(openingInfo.changes) > 0) {
+          this.emitEventTx({
+            eventId: `mempool.opening:${params.txid}`,
+            type: 'mempool.opening',
+            blockHeight: null,
+            blockHash: null,
+            txid: params.txid,
+            payloadJson:
+              `{` +
+              `"txid":${JSON.stringify(params.txid)},` +
+              `"opening_hash":${JSON.stringify(openingHash)},` +
+              `"contract_opening_hex":${JSON.stringify(params.contractOpeningHex)},` +
+              `"captured_from":${JSON.stringify(params.capturedFrom ?? 'mempool')},` +
+              `"raw_entry":${params.rawEntryJson.trim() || 'null'}` +
+              `}`,
+            createdAt: now,
+          });
+        }
       }
     });
   }
@@ -724,10 +1118,24 @@ export class IndexerStore {
     );
 
     let evicted = 0;
+    const now = new Date().toISOString();
     this.runInTransaction(() => {
       for (const row of rows) {
         if (!pendingTxidsOnNode.has(row.txid) && row.last_seen_at <= cutoffIso) {
           markEvicted.run(row.txid);
+          this.emitEventTx({
+            eventId: `mempool.evicted:${row.txid}`,
+            type: 'mempool.evicted',
+            blockHeight: null,
+            blockHash: null,
+            txid: row.txid,
+            payloadJson: JSON.stringify({
+              txid: row.txid,
+              last_seen_at: row.last_seen_at,
+              cutoff_at: cutoffIso,
+            }),
+            createdAt: now,
+          });
           evicted += 1;
         }
       }

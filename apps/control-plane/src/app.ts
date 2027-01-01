@@ -15,12 +15,15 @@ import { createNodesRoute, type NodesRouteDeps } from './routes/nodes.js';
 import { createRpcRoute, type RpcRouteDeps } from './routes/rpc.js';
 import { createSharedPoolRoute } from './routes/shared-pool.js';
 import { createSharedRpcRoute } from './routes/shared-rpc.js';
+import { createStreamRoute } from './routes/stream.js';
+import { createWebhooksRoute } from './routes/webhooks.js';
 import {
   sanitizeHardwareCheckMessage,
   type HardwareCheckResult,
 } from './security/hardware.js';
 import type { SharedPoolRouter, SlidingWindowKeyRateLimiter } from './shared-pool/index.js';
 import { createStaticRoute } from './static.js';
+import type { WebhookStore } from './webhooks/index.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -46,6 +49,8 @@ export interface FullAppDependencies {
   sharedKeysRepo?: SharedApiKeysStore;
   sharedPool?: SharedPoolRouter;
   sharedKeyLimiter?: SlidingWindowKeyRateLimiter;
+  webhookStore?: WebhookStore;
+  allowInsecureWebhookLocalhost?: boolean;
   getHardwareCheck?: () => HardwareCheckResult | null;
   hardwareCheck?: HardwareCheckResult | null;
   fetchImpl?: typeof fetch;
@@ -255,6 +260,34 @@ export function createFullApp(deps: FullAppDependencies): Hono {
             sharedKeysRepo: deps.sharedKeysRepo,
             keyLimiter: deps.sharedKeyLimiter,
             fetchImpl: deps.fetchImpl,
+            now: deps.now,
+            getClientIp: deps.getClientIp,
+            trustProxy,
+            trustedProxyHops,
+          }),
+        );
+
+        app.route(
+          '/',
+          createStreamRoute({
+            indexerUrl: ctx.config.indexerUrl,
+            sharedKeysRepo: deps.sharedKeysRepo,
+            keyLimiter: deps.sharedKeyLimiter,
+            fetchImpl: deps.fetchImpl,
+            now: deps.now,
+          }),
+        );
+      }
+
+      if (deps.webhookStore) {
+        app.route(
+          '/',
+          createWebhooksRoute({
+            config: ctx.config,
+            webhookStore: deps.webhookStore,
+            userAuth: deps.userAuth,
+            allowInsecureLocalhost:
+              deps.allowInsecureWebhookLocalhost ?? ctx.config.authMode === 'local-test',
             now: deps.now,
             getClientIp: deps.getClientIp,
             trustProxy,

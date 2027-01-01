@@ -3,7 +3,8 @@
 }
 
 {$DOMAIN} {
-	encode zstd gzip
+	@compressible not path /v1/stream /api/nodes/*/backup
+	encode @compressible zstd gzip
 
 	# Baseline security headers (avoid restrictive CSP until Clause/browser integration is locked).
 	header {
@@ -22,6 +23,16 @@
 	# Disable response buffering for streaming .tar.gz node backups.
 	# Keep upstream keepalive (60s) strictly below Node's keepAliveTimeout (65s) to prevent 502 races.
 	handle /api/nodes/*/backup {
+		reverse_proxy control-plane:8080 {
+			flush_interval -1
+			transport http {
+				keepalive 60s
+			}
+		}
+	}
+
+	# Disable response buffering for Server-Sent Events (/v1/stream).
+	handle /v1/stream {
 		reverse_proxy control-plane:8080 {
 			flush_interval -1
 			transport http {

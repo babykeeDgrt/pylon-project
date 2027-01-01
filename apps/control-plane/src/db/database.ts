@@ -91,6 +91,58 @@ CREATE INDEX IF NOT EXISTS shared_api_keys_user_created_idx
 CREATE INDEX IF NOT EXISTS shared_api_keys_active_hash_idx
   ON shared_api_keys (key_hash)
   WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  secret_enc TEXT NOT NULL,
+  event_types TEXT NOT NULL DEFAULT '[]',
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+  paused_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS webhook_subscriptions_owner_created_idx
+  ON webhook_subscriptions (owner_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS webhook_subscriptions_active_idx
+  ON webhook_subscriptions (id)
+  WHERE active = 1;
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id TEXT PRIMARY KEY,
+  subscription_id TEXT NOT NULL REFERENCES webhook_subscriptions(id) ON DELETE CASCADE,
+  event_seq INTEGER NOT NULL DEFAULT 0 CHECK (event_seq >= 0),
+  event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'dead')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_retry_at TEXT NOT NULL,
+  last_status_code INTEGER,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS webhook_deliveries_sub_event_idx
+  ON webhook_deliveries (subscription_id, event_id);
+
+CREATE INDEX IF NOT EXISTS webhook_deliveries_sub_created_idx
+  ON webhook_deliveries (subscription_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS webhook_deliveries_pending_due_idx
+  ON webhook_deliveries (next_retry_at)
+  WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS webhook_cursor (
+  id TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+  updated_at TEXT NOT NULL
+);
 `;
 
 function isInMemoryPath(databasePath: string): boolean {

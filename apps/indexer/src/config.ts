@@ -14,6 +14,8 @@ export interface IndexerConfig {
   finalityDepthBlocks: number;
   stalePollThresholdMs: number;
   healthMaxLagBlocks: number;
+  eventMaxRows: number;
+  eventPruneIntervalMs: number;
 }
 
 function parseIntEnv(
@@ -67,5 +69,7 @@ export function loadConfig(): IndexerConfig {
     finalityDepthBlocks: 18,
     stalePollThresholdMs: parseIntEnv('INDEXER_STALE_POLL_MS', 60_000, 5_000, 600_000),
     healthMaxLagBlocks: parseIntEnv('INDEXER_HEALTH_MAX_LAG_BLOCKS', 20, 1, 41),
+    eventMaxRows: parseIntEnv('INDEXER_EVENT_MAX_ROWS', 500_000, 1_000, 10_000_000),
+    eventPruneIntervalMs: parseIntEnv('INDEXER_EVENT_PRUNE_INTERVAL_MS', 3_600_000, 60_000, 86_400_000),
   };
 }

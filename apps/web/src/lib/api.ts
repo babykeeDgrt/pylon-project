@@ -1022,6 +1022,78 @@ export interface VerifyReceiptResponse {
 	[key: string]: unknown;
 }
 
+/**
+ * Quotes bare JSON integer literals outside `±Number.MAX_SAFE_INTEGER` (when outside string
+ * literals) so `JSON.parse()` never silently rounds Parano1d `u64` fields such as
+ * `creation_id: 9223372036855223363` -> `9223372036855223296`.
+ */
+export function quoteUnsafeJsonIntegers(rawText: string): string {
+	const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+	let out = '';
+	let i = 0;
+	while (i < rawText.length) {
+		const ch = rawText.charCodeAt(i);
+		// Copy string literals verbatim (handling backslash escapes).
+		if (ch === 0x22 /* " */) {
+			let j = i + 1;
+			while (j < rawText.length) {
+				const c = rawText.charCodeAt(j);
+				if (c === 0x5c /* \ */) {
+					j += 2;
+					continue;
+				}
+				if (c === 0x22 /* " */) {
+					j += 1;
+					break;
+				}
+				j += 1;
+			}
+			out += rawText.slice(i, j);
+			i = j;
+			continue;
+		}
+		// Inspect bare JSON numeric tokens.
+		if (ch === 0x2d /* - */ || (ch >= 0x30 /* 0 */ && ch <= 0x39 /* 9 */)) {
+			let j = i + 1;
+			let isFloat = false;
+			while (j < rawText.length) {
+				const c = rawText.charCodeAt(j);
+				if (c >= 0x30 && c <= 0x39) {
+					j += 1;
+				} else if (c === 0x2e /* . */ || c === 0x65 /* e */ || c === 0x45 /* E */ || c === 0x2b /* + */ || c === 0x2d /* - */) {
+					isFloat = true;
+					j += 1;
+				} else {
+					break;
+				}
+			}
+			const token = rawText.slice(i, j);
+			if (!isFloat && token.length >= 16) {
+				try {
+					const big = BigInt(token);
+					if (big > MAX_SAFE || big < -MAX_SAFE) {
+						out += `"${token}"`;
+						i = j;
+						continue;
+					}
+				} catch {
+					// Not an integer — fall through and copy verbatim.
+				}
+			}
+			out += token;
+			i = j;
+			continue;
+		}
+		out += rawText[i];
+		i += 1;
+	}
+	return out;
+}
+
+export function parseLosslessJson<T>(rawText: string): T {
+	return JSON.parse(quoteUnsafeJsonIntegers(rawText)) as T;
+}
+
 export async function fetchPublicIndexerStatus(
 	options: ApiRequestOptions = {}
 ): Promise<PublicIndexerStatusResponse> {
@@ -1052,7 +1124,7 @@ export async function fetchPublicIndexerStatus(
 		);
 	}
 
-	return (await response.json()) as PublicIndexerStatusResponse;
+	return parseLosslessJson<PublicIndexerStatusResponse>(await response.text());
 }
 
 export async function fetchPublicIndexerProof(
@@ -1094,7 +1166,7 @@ export async function fetchPublicIndexerProof(
 		throw new ApiError(response.status, serverMessage ?? fallback, serverMessage);
 	}
 
-	return (await response.json()) as PublicIndexerProofResponse;
+	return parseLosslessJson<PublicIndexerProofResponse>(await response.text());
 }
 
 export async function verifyPublicIndexerReceipt(
@@ -1141,7 +1213,7 @@ export async function verifyPublicIndexerReceipt(
 		throw new ApiError(response.status, serverMessage ?? fallback, serverMessage);
 	}
 
-	return (await response.json()) as VerifyReceiptResponse;
+	return parseLosslessJson<VerifyReceiptResponse>(await response.text());
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

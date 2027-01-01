@@ -283,6 +283,10 @@ export function createIndexerRoute(deps: IndexerRouteDeps): Hono {
 
     const responseHeaders = new Headers(options.headers);
     responseHeaders.set('Content-Type', 'application/json');
+    const losslessInts = upstreamResponse.headers.get('x-indexer-lossless-ints');
+    if (losslessInts) {
+      responseHeaders.set('X-Indexer-Lossless-Ints', losslessInts);
+    }
 
     if (
       upstreamResponse.status === 204 ||

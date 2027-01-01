@@ -1,6 +1,7 @@
 import { MAX_U64 } from '@noid-cloud/shared';
 
 const UINT_RE = /^(?:0|[1-9][0-9]*)$/;
+const SINT_RE = /^-?(?:0|[1-9][0-9]*)$/;
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 
 /**
@@ -229,6 +230,89 @@ export function parseRawSafeInt(raw: string | undefined): number | null {
 }
 
 /**
+ * Reads a signed safe JS integer (e.g., standard negative JSON-RPC error codes like -32000).
+ */
+export function parseRawSignedSafeInt(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const candidate = raw.trim();
+  if (!SINT_RE.test(candidate)) return null;
+  try {
+    const big = BigInt(candidate);
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    if (big < -maxSafe || big > maxSafe) return null;
+    return Number(big);
+  } catch {
+    return null;
+  }
+}
+
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Quotes bare RFC 8259 JSON integer tokens outside `±Number.MAX_SAFE_INTEGER` (skipping string
+ * literals, floats, exponents, and safe integers) so standard `JSON.parse()` / `res.json()` never
+ * silently rounds Parano1d `u64` fields such as `creation_id: 9223372036855223350`.
+ */
+export function quoteUnsafeJsonIntegers(rawText: string): string {
+  let out = '';
+  let lastCopied = 0;
+  let i = 0;
+
+  while (i < rawText.length) {
+    const ch = rawText.charCodeAt(i);
+    // Skip string literals verbatim (handling backslash escapes).
+    if (ch === 0x22 /* " */) {
+      const end = scanStringEnd(rawText, i);
+      if (end < 0) {
+        break;
+      }
+      i = end;
+      continue;
+    }
+
+    // Inspect bare JSON numeric tokens.
+    if (ch === 0x2d /* - */ || (ch >= 0x30 /* 0 */ && ch <= 0x39 /* 9 */)) {
+      let j = i + 1;
+      let isFloat = false;
+      while (j < rawText.length) {
+        const c = rawText.charCodeAt(j);
+        if (c >= 0x30 && c <= 0x39) {
+          j += 1;
+        } else if (
+          c === 0x2e /* . */ ||
+          c === 0x65 /* e */ ||
+          c === 0x45 /* E */ ||
+          c === 0x2b /* + */ ||
+          c === 0x2d /* - */
+        ) {
+          isFloat = true;
+          j += 1;
+        } else {
+          break;
+        }
+      }
+
+      if (!isFloat && j - i >= 16) {
+        const token = rawText.slice(i, j);
+        if (SINT_RE.test(token)) {
+          const big = BigInt(token);
+          if (big > MAX_SAFE_BIGINT || big < -MAX_SAFE_BIGINT) {
+            out += rawText.slice(lastCopied, i) + `"${token}"`;
+            lastCopied = j;
+          }
+        }
+      }
+      i = j;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return lastCopied === 0 ? rawText : out + rawText.slice(lastCopied);
+}
+
+/**
  * Reads a boolean from a raw JSON token.
  */
 export function parseRawBoolean(raw: string | undefined): boolean | null {
@@ -279,7 +363,7 @@ export function extractJsonRpcEnvelopeRaw(bodyText: string):
   const errorRaw = fields.get('error');
   if (errorRaw !== undefined && errorRaw.trim() !== 'null') {
     const errFields = extractObjectFieldsRaw(errorRaw);
-    const code = errFields ? parseRawSafeInt(errFields.get('code')) : null;
+    const code = errFields ? parseRawSignedSafeInt(errFields.get('code')) : null;
     const message =
       (errFields ? parseRawString(errFields.get('message')) : null) ?? 'Upstream JSON-RPC error';
     return { ok: false, kind: 'rpc_error', errorRaw, code, message };

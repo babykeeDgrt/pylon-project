@@ -39,12 +39,14 @@ export class IndexerEngine {
   private mempoolInFlight = false;
   private blockInFlight = false;
   private backfillInFlight = false;
+  private pruneInFlight = false;
   private running = false;
   private abortController = new AbortController();
 
   private mempoolTimer: ReturnType<typeof setInterval> | null = null;
   private blockTimer: ReturnType<typeof setInterval> | null = null;
   private backfillTimer: ReturnType<typeof setInterval> | null = null;
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private activePromises = new Set<Promise<unknown>>();
 
   constructor(options: IndexerEngineOptions) {
@@ -68,6 +70,10 @@ export class IndexerEngine {
       () => this.scheduleBackfillPoll(),
       this.config.backfillIntervalMs,
     );
+    this.pruneTimer = setInterval(
+      () => this.scheduleEventPrune(),
+      this.config.eventPruneIntervalMs,
+    );
   }
 
   async stop(): Promise<void> {
@@ -76,9 +82,11 @@ export class IndexerEngine {
     if (this.mempoolTimer) clearInterval(this.mempoolTimer);
     if (this.blockTimer) clearInterval(this.blockTimer);
     if (this.backfillTimer) clearInterval(this.backfillTimer);
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
     this.mempoolTimer = null;
     this.blockTimer = null;
     this.backfillTimer = null;
+    this.pruneTimer = null;
 
     this.abortController.abort();
     await Promise.allSettled([...this.activePromises]);
@@ -125,6 +133,37 @@ export class IndexerEngine {
         }
       }),
     );
+  }
+
+  private scheduleEventPrune(): void {
+    if (!this.running || this.pruneInFlight || this.blockInFlight || this.abortController.signal.aborted) {
+      return;
+    }
+    void this.track(
+      Promise.resolve()
+        .then(() => this.pruneEventsOnce())
+        .catch((err) => {
+          if (!this.abortController.signal.aborted) {
+            this.log(`event prune error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }),
+    );
+  }
+
+  pruneEventsOnce(): number {
+    if (this.pruneInFlight || this.blockInFlight || this.abortController.signal.aborted) {
+      return 0;
+    }
+    this.pruneInFlight = true;
+    try {
+      const pruned = this.store.pruneOldEvents(this.config.eventMaxRows);
+      if (pruned > 0) {
+        this.log(`pruned ${pruned} old indexer_events rows (max=${this.config.eventMaxRows})`);
+      }
+      return pruned;
+    } finally {
+      this.pruneInFlight = false;
+    }
   }
 
   private pruneSeenMempool(nowMs: number): void {
@@ -278,17 +317,7 @@ export class IndexerEngine {
           // Up to date — still ensure finality watermark advances if needed.
           const finalizedThreshold = targetTip - this.config.finalityDepthBlocks;
           if (finalizedThreshold >= 0 && finalizedThreshold > localState.finalized_height) {
-            this.store.db
-              .prepare(
-                `UPDATE indexer_blocks SET finalized = 1 WHERE canonical = 1 AND height <= ? AND finalized = 0`,
-              )
-              .run(finalizedThreshold);
-            this.store.db
-              .prepare(
-                `UPDATE indexer_txs SET finalized = 1 WHERE canonical = 1 AND block_height <= ? AND finalized = 0`,
-              )
-              .run(finalizedThreshold);
-            this.store.updateSyncState({ finalizedHeight: finalizedThreshold });
+            this.store.finalizeCanonicalUpTo(finalizedThreshold);
           }
           return { ingested, reorgDepth, gapRecorded, halted: false };
         }
