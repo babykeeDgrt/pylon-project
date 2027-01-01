@@ -22,6 +22,7 @@
 		type StatusTone
 	} from '$lib/format';
 	import Icon from './Icon.svelte';
+	import PrunedBlockProofWidget from './PrunedBlockProofWidget.svelte';
 
 	let {
 		poolStatus,
@@ -365,6 +366,9 @@
 			</div>
 		</section>
 	</div>
+
+	<!-- Public Historical Indexer / Pruned Block Proof Widget -->
+	<PrunedBlockProofWidget />
 
 	<!-- Recent Node Activity (shown only when billingEvents is non-empty) -->
 	{#if recentEvents.length > 0}
