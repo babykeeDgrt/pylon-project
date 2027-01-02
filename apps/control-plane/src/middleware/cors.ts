@@ -1,4 +1,5 @@
 import type { MiddlewareHandler } from 'hono';
+import { stripTrailingSlashes } from '@noid-cloud/shared';
 
 export interface CorsOptions {
   /** Allowed browser origins. Supports `'*'` or an explicit allowlist (trailing slashes ignored). */
@@ -37,7 +38,7 @@ const DEFAULT_EXPOSE_HEADERS = [
 const DEFAULT_MAX_AGE_SECONDS = 600;
 
 function normalizeOrigin(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+  return stripTrailingSlashes(raw.trim());
 }
 
 function appendVary(headers: Headers, token: string): void {

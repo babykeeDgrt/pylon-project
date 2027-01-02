@@ -12,6 +12,7 @@ import {
   RPC_RATE_LIMIT_PER_MIN,
   RPC_UPSTREAM_TIMEOUT_MS,
   isAuthMode,
+  stripTrailingSlashes,
   type AuthMode,
 } from '@noid-cloud/shared';
 import {
@@ -118,7 +119,7 @@ function parseOptionalUrl(raw: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
-  return value.replace(/\/+$/, '');
+  return stripTrailingSlashes(value);
 }
 
 function parseStringWithDefault(raw: string | undefined, defaultValue: string): string {
@@ -146,7 +147,7 @@ export function parseAllowedOrigins(raw: string | undefined): readonly string[] 
   }
   const items = raw
     .split(',')
-    .map((entry) => entry.trim().replace(/\/+$/, ''))
+    .map((entry) => stripTrailingSlashes(entry.trim()))
     .filter((entry) => entry.length > 0);
 
   if (items.length === 0) {
@@ -208,7 +209,7 @@ export function parseSharedPoolUrls(raw: string | undefined): readonly string[] 
         `Invalid SHARED_POOL_URLS entry (hash fragments are not allowed): "${entry}"`,
       );
     }
-    urls.push(entry.replace(/\/+$/, ''));
+    urls.push(stripTrailingSlashes(entry));
   }
 
   return urls;

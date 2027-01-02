@@ -4,6 +4,7 @@ import {
   RPC_ORIGIN_DENIED_MESSAGE,
   SHARED_API_KEY_PREFIX,
   matchRpcRequestOrigin,
+  stripTrailingSlashes,
 } from '@noid-cloud/shared';
 import type { AppConfig } from '../config.js';
 import type { SharedApiKeysStore } from '../db/types.js';
@@ -129,7 +130,7 @@ export interface IndexerRouteDeps {
  */
 export function createIndexerRoute(deps: IndexerRouteDeps): Hono {
   const router = new Hono();
-  const baseUrl = deps.indexerUrl.replace(/\/+$/, '');
+  const baseUrl = stripTrailingSlashes(deps.indexerUrl);
   const fetchFn = deps.fetchImpl ?? fetch;
   const now = deps.now ?? Date.now;
   const upstreamTimeoutMs = deps.upstreamTimeoutMs ?? INDEXER_UPSTREAM_TIMEOUT_MS;

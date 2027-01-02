@@ -17,8 +17,13 @@ vi.mock('./supabase', () => ({
 const { AUTH_SESSION_STORAGE_KEY, refreshAuthSession, saveLocalAuthSession, signOut } =
 	await import('./auth');
 const { ACTIVE_NODE_STORAGE_KEY } = await import('./format');
-const { SHARED_API_KEY_STORAGE_KEY, saveActiveNodeSession, saveSharedApiKey } =
-	await import('./storage');
+const {
+	SHARED_API_KEY_STORAGE_KEY,
+	loadActiveNodeSession,
+	loadSharedApiKeyRecord,
+	saveActiveNodeSession,
+	saveSharedApiKey
+} = await import('./storage');
 
 const SUPABASE_CONFIG: PublicConfigResponse = {
 	authMode: 'supabase',
@@ -170,6 +175,8 @@ describe('refreshAuthSession', () => {
 			expect(store.get(AUTH_SESSION_STORAGE_KEY)).toBeUndefined();
 			expect(store.get(ACTIVE_NODE_STORAGE_KEY)).toBeUndefined();
 			expect(store.get(SHARED_API_KEY_STORAGE_KEY)).toBeUndefined();
+			expect(loadActiveNodeSession()).toBeNull();
+			expect(loadSharedApiKeyRecord('u-1')).toBeNull();
 		} finally {
 			if (originalWindow === undefined) {
 				delete (globalThis as { window?: unknown }).window;

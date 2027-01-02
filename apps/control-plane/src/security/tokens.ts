@@ -11,7 +11,12 @@ export function generateBearerToken(): string {
 }
 
 /**
- * Computes the SHA-256 lowercase hex digest of a bearer token.
+ * Computes the SHA-256 lowercase hex digest of a high-entropy CSPRNG bearer token or API key.
+ *
+ * SECURITY NOTE: Only for server-generated random tokens (>=192 bits of entropy, e.g. 24-32 byte
+ * `randomBytes()` keys/tokens). Never use for user-chosen passwords — password hashing uses salted
+ * `scryptSync` in `db/local-auth.ts`. Fast SHA-256 is required here for O(1) indexed DB lookups
+ * and to prevent CPU/memory DoS on hot RPC/SSE/indexer gateway endpoints.
  */
 export function hashToken(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex');

@@ -1,3 +1,4 @@
+import { stripTrailingSlashes } from '@noid-cloud/shared';
 import { parseJsonLosslessU64 } from '../provisioner/docker.js';
 import { assertWebhookUrlResolvesPublic, buildWebhookHeaders } from './signing.js';
 import type { WebhookStore } from './store.js';
@@ -87,7 +88,7 @@ export function computeRetryDelayMs(attemptNumber: number): number {
  *    per-request timeout, exponential backoff, dead-lettering, and circuit-breaker auto-pause.
  */
 export function createWebhookWorker(options: WebhookWorkerOptions): WebhookWorker {
-  const baseUrl = options.indexerUrl.replace(/\/+$/, '');
+  const baseUrl = stripTrailingSlashes(options.indexerUrl);
   const fetchFn = options.fetchImpl ?? fetch;
   const intervalMs = options.intervalMs ?? DEFAULT_WEBHOOK_POLL_INTERVAL_MS;
   const deliveryTimeoutMs = options.deliveryTimeoutMs ?? DEFAULT_WEBHOOK_DELIVERY_TIMEOUT_MS;

@@ -7,6 +7,7 @@ import {
   RPC_GATEWAY_PORT,
   SHARED_POOL_MAX_TIP_LAG_BLOCKS,
   SHARED_POOL_MIN_PEERS,
+  stripTrailingSlashes,
   type SharedPoolHealthStatus,
   type SharedPoolStatusResponse,
 } from '@noid-cloud/shared';
@@ -219,7 +220,7 @@ export class SharedPoolManager implements SharedPoolRouter {
   private inFlightPoll: Promise<SharedPoolStatusResponse> | null = null;
 
   constructor(options: SharedPoolManagerOptions = {}) {
-    this.explicitUrls = (options.sharedPoolUrls ?? []).map((url) => url.replace(/\/+$/, ''));
+    this.explicitUrls = (options.sharedPoolUrls ?? []).map((url) => stripTrailingSlashes(url));
     this.sharedPoolSize = options.sharedPoolSize ?? DEFAULT_SHARED_POOL_SIZE;
     this.docker = options.docker;
     this.dockerNetwork = options.dockerNetwork ?? DEFAULT_DOCKER_NETWORK;

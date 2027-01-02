@@ -44,6 +44,8 @@ describe('storage shared API key userId/keyId binding', () => {
 	});
 
 	afterEach(() => {
+		clearActiveNodeSession();
+		clearSharedApiKey();
 		if (originalWindow === undefined) {
 			delete (globalThis as { window?: unknown }).window;
 		} else {
@@ -55,20 +57,14 @@ describe('storage shared API key userId/keyId binding', () => {
 		}
 	});
 
-	it('stores and loads userId, keyId, and secret for the matching user', () => {
+	it('stores and loads userId, keyId, and secret in memory without writing cleartext to sessionStorage', () => {
 		saveSharedApiKey({
 			userId: 'user-1',
 			keyId: 'key-abc',
 			secret: '  pyl_sk_secret123  '
 		});
 
-		const raw = sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY);
-		expect(raw).not.toBeNull();
-		expect(JSON.parse(raw!)).toEqual({
-			userId: 'user-1',
-			keyId: 'key-abc',
-			secret: 'pyl_sk_secret123'
-		});
+		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
 
 		expect(loadSharedApiKeyRecord('user-1')).toEqual({
 			userId: 'user-1',
@@ -78,7 +74,7 @@ describe('storage shared API key userId/keyId binding', () => {
 		expect(loadSharedApiKey('user-1')).toBe('pyl_sk_secret123');
 	});
 
-	it('discards stored key from sessionStorage when userId mismatches', () => {
+	it('discards cached key when userId mismatches', () => {
 		saveSharedApiKey({
 			userId: 'user-1',
 			keyId: 'key-abc',
@@ -86,13 +82,21 @@ describe('storage shared API key userId/keyId binding', () => {
 		});
 
 		expect(loadSharedApiKeyRecord('user-2')).toBeNull();
+		expect(loadSharedApiKeyRecord('user-1')).toBeNull();
 		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
 	});
 
-	it('discards legacy plain-string shared keys without user binding', () => {
+	it('scrubs legacy sessionStorage shared keys and never restores them', () => {
 		sessionStorage.setItem(SHARED_API_KEY_STORAGE_KEY, 'pyl_sk_legacy_plain_string');
 
 		expect(parseStoredSharedApiKey('pyl_sk_legacy_plain_string', 'user-1')).toBeNull();
+		expect(loadSharedApiKeyRecord('user-1')).toBeNull();
+		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
+
+		sessionStorage.setItem(
+			SHARED_API_KEY_STORAGE_KEY,
+			JSON.stringify({ userId: 'user-1', keyId: 'key-1', secret: 'pyl_sk_legacy_json' })
+		);
 		expect(loadSharedApiKeyRecord('user-1')).toBeNull();
 		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
 	});
@@ -119,9 +123,11 @@ describe('storage shared API key userId/keyId binding', () => {
 			secret: 'pyl_sk_pasted'
 		});
 		expect(loadSharedApiKey(null)).toBeNull();
+		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
 	});
 
-	it('clears both active node session and shared API key cleanly', () => {
+	it('holds active node session in memory without writing to sessionStorage and clears both cleanly', () => {
+		sessionStorage.setItem(ACTIVE_NODE_STORAGE_KEY, JSON.stringify({ nodeId: 'stale', rpcUrl: '/rpc/stale', token: 'old' }));
 		saveActiveNodeSession({
 			nodeId: 'node-1',
 			rpcUrl: '/rpc/node-1',
@@ -133,9 +139,14 @@ describe('storage shared API key userId/keyId binding', () => {
 			secret: 'pyl_sk_secret'
 		});
 
+		expect(sessionStorage.getItem(ACTIVE_NODE_STORAGE_KEY)).toBeNull();
+		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
 		expect(loadActiveNodeSession()?.nodeId).toBe('node-1');
+
 		clearActiveNodeSession();
 		clearSharedApiKey();
+		expect(loadActiveNodeSession()).toBeNull();
+		expect(loadSharedApiKeyRecord('user-1')).toBeNull();
 		expect(sessionStorage.getItem(ACTIVE_NODE_STORAGE_KEY)).toBeNull();
 		expect(sessionStorage.getItem(SHARED_API_KEY_STORAGE_KEY)).toBeNull();
 	});

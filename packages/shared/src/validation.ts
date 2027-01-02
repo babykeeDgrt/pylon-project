@@ -40,6 +40,17 @@ export type MatchRpcRequestOriginResult =
   | { allowed: false };
 
 /**
+ * Strips any trailing `'/'` characters in linear time without regex backtracking.
+ */
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
  * Strictly normalizes a single RPC allowed origin string into canonical `scheme://host[:port]`.
  * Returns `null` if the value is empty, `null`, contains wildcards/query/hash/whitespace/userinfo/
  * backslashes, uses a non-`http(s)` scheme, includes a path, or ends with a trailing slash or colon.

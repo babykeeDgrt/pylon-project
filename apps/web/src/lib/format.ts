@@ -1,6 +1,7 @@
 import {
 	MICRONOID_PER_NOID,
 	NOID_DECIMALS,
+	stripTrailingSlashes,
 	type NodeStatus,
 	type NodeStatusResponse,
 	type PublicNodeSummary,
@@ -10,7 +11,7 @@ import {
 export const ACTIVE_NODE_STORAGE_KEY = 'noid-cloud:active-node';
 
 /**
- * Tab-scoped per-node RPC bearer token record stored strictly in `sessionStorage`.
+ * Tab-scoped per-node RPC bearer token record held in browser tab memory (never `localStorage`/`sessionStorage`).
  */
 export interface ActiveNodeSession {
 	nodeId: string;
@@ -362,7 +363,7 @@ export function formatMetric(value: number | null | undefined): string {
  */
 export function normalizeApiBaseUrl(raw?: string): string {
 	if (!raw) return '';
-	return raw.trim().replace(/\/+$/, '');
+	return stripTrailingSlashes(raw.trim());
 }
 
 /**

@@ -61,6 +61,7 @@ import {
   parseJsonRpcPayload,
   parseJsonRpcRequest,
   parseU64,
+  stripTrailingSlashes,
   toSafeU64String,
   validateRpcAllowedOrigins,
 } from "./index.js";
@@ -928,5 +929,22 @@ describe("matchRpcRequestOrigin", () => {
         `should deny ${String(origin)}`,
       ).toEqual({ allowed: false });
     }
+  });
+});
+
+describe("stripTrailingSlashes", () => {
+  it("strips zero, one, or many trailing slashes without altering internal slashes", () => {
+    expect(stripTrailingSlashes("")).toBe("");
+    expect(stripTrailingSlashes("/")).toBe("");
+    expect(stripTrailingSlashes("////")).toBe("");
+    expect(stripTrailingSlashes("https://example.com")).toBe("https://example.com");
+    expect(stripTrailingSlashes("https://example.com/")).toBe("https://example.com");
+    expect(stripTrailingSlashes("https://example.com///")).toBe("https://example.com");
+    expect(stripTrailingSlashes("https://example.com/a/b///")).toBe("https://example.com/a/b");
+  });
+
+  it("handles pathological slash prefixes in linear time without backtracking", () => {
+    const input = `${"/".repeat(100_000)}a`;
+    expect(stripTrailingSlashes(input)).toBe(input);
   });
 });

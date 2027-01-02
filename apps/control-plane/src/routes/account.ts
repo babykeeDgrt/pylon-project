@@ -1,5 +1,10 @@
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
-import type { AccountResponse, NodeRecord, PublicNodeSummary } from '@noid-cloud/shared';
+import {
+  stripTrailingSlashes,
+  type AccountResponse,
+  type NodeRecord,
+  type PublicNodeSummary,
+} from '@noid-cloud/shared';
 import type { AppConfig } from '../config.js';
 import type { NodesStore } from '../db/types.js';
 import type { AuthVariables } from '../middleware/auth.js';
@@ -19,7 +24,7 @@ export interface AccountRouteDeps {
 
 function buildPublicRpcUrl(nodeId: string, config: Pick<AppConfig, 'publicBaseUrl' | 'port'>): string {
   if (config.publicBaseUrl) {
-    return `${config.publicBaseUrl.replace(/\/+$/, '')}/rpc/${nodeId}`;
+    return `${stripTrailingSlashes(config.publicBaseUrl)}/rpc/${nodeId}`;
   }
   return `http://127.0.0.1:${config.port}/rpc/${nodeId}`;
 }

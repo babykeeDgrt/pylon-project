@@ -1,4 +1,5 @@
 import { createGzip } from 'node:zlib';
+import { stripTrailingSlashes } from '@noid-cloud/shared';
 
 const TAR_BLOCK_SIZE = 512;
 const USTAR_NAME_MAX_BYTES = 100;
@@ -84,7 +85,7 @@ function normalizeSkipSet(skipNames: ReadonlySet<string> | undefined): Set<strin
     return result;
   }
   for (const raw of skipNames) {
-    const normalized = normalizeTarPath(raw).replace(/\/+$/, '');
+    const normalized = stripTrailingSlashes(normalizeTarPath(raw));
     if (normalized.length > 0 && normalized !== '.') {
       result.add(normalized);
     }
@@ -96,7 +97,7 @@ function shouldSkipPath(normalizedName: string, normalizedSkip: ReadonlySet<stri
   if (normalizedSkip.size === 0) {
     return false;
   }
-  const trimmed = normalizedName.replace(/\/+$/, '');
+  const trimmed = stripTrailingSlashes(normalizedName);
   if (normalizedSkip.has(trimmed) || normalizedSkip.has(normalizedName)) {
     return true;
   }

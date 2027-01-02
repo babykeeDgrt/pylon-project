@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   SEALED_KEY_FILES,
   isNodePlan,
+  stripTrailingSlashes,
   type AdminLifecycleResponse,
   type CreateNodeResponse,
   type NodeLogsResponse,
@@ -134,7 +135,7 @@ export class NodeProvisionerService {
 
   private buildPublicRpcUrl(nodeId: string): string {
     if (this.config.publicBaseUrl) {
-      return `${this.config.publicBaseUrl.replace(/\/+$/, '')}/rpc/${nodeId}`;
+      return `${stripTrailingSlashes(this.config.publicBaseUrl)}/rpc/${nodeId}`;
     }
     return `http://127.0.0.1:${this.config.port}/rpc/${nodeId}`;
   }

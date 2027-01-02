@@ -334,7 +334,7 @@
 				{:else}
 					<div class="flex flex-wrap items-center justify-between gap-2">
 						<p class="text-xs text-[var(--text-subtle)]">
-							Cached only in this tab's <code class="font-mono text-[var(--text-muted)]">sessionStorage</code> — copy now or rotate later.
+							Held in memory for this tab only — copy now or rotate later.
 						</p>
 						<button
 							type="button"

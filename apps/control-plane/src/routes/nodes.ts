@@ -2,6 +2,7 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import {
   isNodePlan,
   isPlainObject,
+  stripTrailingSlashes,
   validateRpcAllowedOrigins,
   type NodePlan,
   type NodeRecord,
@@ -102,7 +103,7 @@ function toPublicNodeSummary(
   config: Pick<AppConfig, 'publicBaseUrl' | 'port'>,
 ): PublicNodeSummary {
   const baseUrl = config.publicBaseUrl
-    ? config.publicBaseUrl.replace(/\/+$/, '')
+    ? stripTrailingSlashes(config.publicBaseUrl)
     : `http://127.0.0.1:${config.port}`;
   return {
     nodeId: node.id,

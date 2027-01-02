@@ -1028,7 +1028,7 @@
 										<span
 											data-testid="active-tab-key-badge-{key.id}"
 											class="ml-1.5 tag tone-sky text-[10px]"
-											title="Cached in this browser tab's sessionStorage"
+											title="Held in memory for this browser tab"
 										>
 											In tab
 										</span>

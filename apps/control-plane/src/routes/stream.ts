@@ -3,6 +3,7 @@ import {
   RPC_ORIGIN_DENIED_MESSAGE,
   SHARED_API_KEY_PREFIX,
   matchRpcRequestOrigin,
+  stripTrailingSlashes,
 } from '@noid-cloud/shared';
 import type { SharedApiKeysStore } from '../db/types.js';
 import { applyRateLimitHeaders, type RateLimitResult } from '../middleware/rate-limit.js';
@@ -83,7 +84,7 @@ export interface StreamRouteDeps {
  */
 export function createStreamRoute(deps: StreamRouteDeps): Hono {
   const router = new Hono();
-  const baseUrl = deps.indexerUrl.replace(/\/+$/, '');
+  const baseUrl = stripTrailingSlashes(deps.indexerUrl);
   const fetchFn = deps.fetchImpl ?? fetch;
   const now = deps.now ?? Date.now;
 
